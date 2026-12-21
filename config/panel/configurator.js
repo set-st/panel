@@ -78,8 +78,12 @@
   const ALARM_PATH = textPath("Panel Alarm Sensor");
   const MAP_PATH = textPath("Panel Map");
   const AIRMON_PATH = textPath("Panel Airmon");
+  const WEBHOOK_PATH = textPath("Panel Airmon Webhook");
+  const NOIP_PATH = textPath("Panel Airmon No-IP");
   // airmon source for the weather, outages and info cards; empty url = off.
   const AIRMON_DEFAULT = { url: "", key: "", region: "kyiv-region", group: "GPV1.1", weather: 900, outages: 300 };
+  const WEBHOOK_DEFAULT = { enabled: true, url: "" };
+  const NOIP_DEFAULT = { enabled: false, host: "", user: "", pass: "", interval: 5 };
   const AIRMON_TYPES = ["weather", "outages", "info"];
   const MAP_BIN_URL = "/api/map.bin";
   const MAP_ALERTS_URL = "/api/alerts";
@@ -427,7 +431,7 @@
   const standalone = () => !window.customElements?.get("esp-app");
 
   async function openEditor() {
-    const state = { cards: [], pages: [], header: "", alarm: "", map: "", airmon: "", page: 0 };
+    const state = { cards: [], pages: [], header: "", alarm: "", map: "", airmon: "", webhook: "", noip: "", page: 0 };
 
     const status = el("p", { class: "sp-status", role: "status" });
     const tabs = el("nav", { class: "sp-tabs" });
@@ -712,7 +716,7 @@
             c.icon && ICON_GLYPH.has(c.icon) ? glyphSpan(c.icon, "sp-glyph sp-tile-glyph") : null,
             el("span", { text: TYPE_SHORT[c.type] || c.type }),
           ]),
-          el("div", { class: "sp-tile-label", text: c.label || (c.type === "subpage" ? subtitle.slice(2) : c.type === "alarm" ? "Повітряна тривога" : c.type === "clock" ? "Годинник" : c.type === "map" ? "Карта тривог" : c.entity) }),
+          el("div", { class: "sp-tile-label", text: c.label || (c.type === "subpage" ? subtitle.slice(2) : c.type === "alarm" ? "Повітряна тривога" : c.type === "clock" ? "Годинник" : c.type === "map" ? "Карта тривог" : c.type === "weather" ? "Погода" : c.type === "outages" ? "Відключення" : c.type === "info" ? "Інфо" : c.entity) }),
           el("div", { class: "sp-tile-entity", text: subtitle }),
           el("div", { class: "sp-tile-actions" }, [
             el("button", { type: "button", title: "Раніше", text: "←", disabled: prev === undefined, onclick: () => swap(index, prev) }),
@@ -877,6 +881,24 @@
       }
     }
 
+    function parseWebhookConfig(text) {
+      try {
+        const raw = JSON.parse(text);
+        return { ...WEBHOOK_DEFAULT, ...(raw && typeof raw === "object" ? raw : {}) };
+      } catch {
+        return { ...WEBHOOK_DEFAULT };
+      }
+    }
+
+    function parseNoipConfig(text) {
+      try {
+        const raw = JSON.parse(text);
+        return { ...NOIP_DEFAULT, ...(raw && typeof raw === "object" ? raw : {}) };
+      } catch {
+        return { ...NOIP_DEFAULT };
+      }
+    }
+
     // airmon settings: home region and outage group from airmon's own lists, and
     // the Kyiv address lookup (streets -> house -> group). The browser calls airmon
     // directly; airmon allows these public GET paths for any origin.
@@ -887,6 +909,7 @@
       const key = el("input", { type: "text", value: cfg.key || "", placeholder: "не обовʼязково (X-Api-Key)" });
       const region = el("select");
       const group = el("select");
+      const point = el("select");
       const weatherMin = el("input", { type: "number", min: "1", max: "1440", step: "1" });
       weatherMin.value = Math.round(Number(cfg.weather) / 60) || 15;
       const outagesMin = el("input", { type: "number", min: "1", max: "1440", step: "1" });
@@ -894,6 +917,7 @@
       const status = el("p", { class: "sp-muted sp-wide" });
       const kyiv = el("div", { class: "sp-wide sp-airmon-kyiv" });
       let regions = [];
+      let points = [];
 
       const fillGroups = (regionId, selected) => {
         const r = regions.find((x) => x.id === regionId);
@@ -903,28 +927,47 @@
         if (keep.includes(selected)) group.value = selected;
         else if (keep.length) group.value = keep[0];
       };
+      const fillPoints = () => {
+        const home = el("option", { value: "0", text: "Домашня громада (за картою)" });
+        point.replaceChildren(home, ...points.map((p) => el("option", { value: String(p.id), text: p.name || `Точка ${p.id}` })));
+        let selected = "0";
+        if (Number.isFinite(Number(cfg.wlat)) && Number.isFinite(Number(cfg.wlon))) {
+          const hit = points.find((p) => Math.abs(Number(p.lat) - Number(cfg.wlat)) < 0.01 &&
+            Math.abs(Number(p.lon) - Number(cfg.wlon)) < 0.01);
+          if (hit) selected = String(hit.id);
+        }
+        point.value = selected;
+      };
       const fillRegions = () => {
         const list = regions.length ? regions : [{ id: cfg.region, name: cfg.region, groups: [] }];
         region.replaceChildren(...list.map((r) => el("option", { value: r.id, text: r.name })));
         region.value = cfg.region;
         fillGroups(region.value, cfg.group);
         kyiv.hidden = region.value !== "kyiv";
+        fillPoints();
       };
 
-      const loadRegions = async () => {
+      const loadMeta = async () => {
         if (!base()) {
-          status.textContent = "Вкажіть адресу airmon, наприклад http://192.168.1.58:8099";
+          status.textContent = "Вкажіть адресу airmon, наприклад http://192.168.1.58:8099 або https://airmon.pda.in.ua";
           return;
         }
         status.classList.remove("sp-error");
-        status.textContent = "Завантаження списку регіонів…";
+        status.textContent = "Завантаження списків airmon…";
         try {
-          const response = await fetch(`${base()}/api/v1/regions`, { cache: "no-store" });
-          if (!response.ok) throw new Error(`HTTP ${response.status}`);
-          const data = await response.json();
+          const [regionsResp, pointsResp] = await Promise.all([
+            fetch(`${base()}/api/v1/regions`, { cache: "no-store" }),
+            fetch(`${base()}/api/v1/weather/points`, { cache: "no-store" }).catch(() => null),
+          ]);
+          if (!regionsResp.ok) throw new Error(`HTTP ${regionsResp.status}`);
+          const data = await regionsResp.json();
           regions = (data.regions || []).map((x) => ({ id: x.id, name: x.name, groups: x.groups || [] }));
+          if (pointsResp && pointsResp.ok) {
+            const pd = await pointsResp.json();
+            points = (pd.points || []).map((x) => ({ id: x.id, name: x.name, lat: x.lat, lon: x.lon }));
+          }
           fillRegions();
-          status.textContent = `Регіонів: ${regions.length}`;
+          status.textContent = `Регіонів: ${regions.length}` + (points.length ? ` · точок погоди: ${points.length}` : "");
         } catch (e) {
           status.textContent = `airmon недоступний з браузера: ${e.message}`;
           status.classList.add("sp-error");
@@ -938,9 +981,9 @@
       // Kyiv address lookup: streets -> house -> group, as in the airmon app.
       let street = null;
       const addrStatus = el("p", { class: "sp-muted sp-wide" });
-      const streetQ = el("input", { type: "text", placeholder: "Вулиця, наприклад Хрещатик" });
+      const streetQ = el("input", { type: "text", placeholder: "Вулиця, наприклад Хрещатик", autocomplete: "off" });
       const streetList = el("div", { class: "sp-airmon-list sp-wide" });
-      const houseQ = el("input", { type: "text", placeholder: "Номер будинку, наприклад 10" });
+      const houseQ = el("input", { type: "text", placeholder: "Номер будинку, наприклад 10", autocomplete: "off", disabled: true });
       const houseList = el("div", { class: "sp-airmon-list sp-wide" });
       const choose = (items, onPick) => items.map((it) => el("button", {
         type: "button",
@@ -953,37 +996,46 @@
         if (!response.ok) throw new Error(`HTTP ${response.status}`);
         return response.json();
       };
-      let timer = 0;
-      const debounce = (fn) => () => {
-        clearTimeout(timer);
-        timer = setTimeout(fn, 350);
-      };
+      let streetTimer = 0, houseTimer = 0;
       const searchStreets = async () => {
         const q = streetQ.value.trim();
-        if (q.length < 2) {
+        street = null;
+        houseQ.value = "";
+        houseQ.disabled = true;
+        houseList.replaceChildren();
+        if (q.length < 3) {
           streetList.replaceChildren();
+          addrStatus.textContent = "Введіть щонайменше 3 літери вулиці";
           return;
         }
         try {
+          addrStatus.textContent = "Шукаємо вулицю…";
           const data = await getJson(`/api/v1/address/kyiv/streets?query=${encodeURIComponent(q)}`);
-          streetList.replaceChildren(...choose(data.items || [], (it) => {
+          const items = data.items || [];
+          streetList.replaceChildren(...choose(items, (it) => {
             street = it;
             streetList.replaceChildren();
             houseList.replaceChildren();
+            houseQ.value = "";
+            houseQ.disabled = false;
             addrStatus.textContent = `Вулиця: ${it.label}. Введіть номер будинку.`;
-            searchHouses();
+            houseQ.focus();
           }));
-          if (!(data.items || []).length) addrStatus.textContent = "Вулиць не знайдено.";
+          addrStatus.textContent = items.length ? `Знайдено вулиць: ${items.length} — оберіть потрібну.` : "Вулиць не знайдено.";
         } catch (e) {
+          streetList.replaceChildren();
           addrStatus.textContent = `Пошук вулиці не вдався: ${e.message}`;
         }
       };
       const searchHouses = async () => {
-        if (!street) return;
         const q = houseQ.value.trim();
+        houseList.replaceChildren();
+        if (!street || !q) return;
         try {
+          addrStatus.textContent = "Шукаємо будинок…";
           const data = await getJson(`/api/v1/address/kyiv/houses?street_id=${encodeURIComponent(street.id)}&query=${encodeURIComponent(q)}`);
-          houseList.replaceChildren(...choose(data.items || [], async (it) => {
+          const items = data.items || [];
+          houseList.replaceChildren(...choose(items, async (it) => {
             try {
               const found = await getJson(`/api/v1/address/kyiv/group?street_id=${encodeURIComponent(street.id)}&house_id=${encodeURIComponent(it.id)}`);
               if (!found.group) throw new Error("група не знайдена");
@@ -994,22 +1046,32 @@
               addrStatus.textContent = `Групу не знайдено: ${e.message}`;
             }
           }));
+          addrStatus.textContent = items.length ? `Знайдено будинків: ${items.length} — оберіть потрібний.` : "Будинків не знайдено. Перевірте номер.";
         } catch (e) {
+          houseList.replaceChildren();
           addrStatus.textContent = `Пошук будинку не вдався: ${e.message}`;
         }
       };
-      streetQ.addEventListener("input", debounce(searchStreets));
-      houseQ.addEventListener("input", debounce(searchHouses));
+      streetQ.addEventListener("input", () => {
+        clearTimeout(streetTimer);
+        streetTimer = setTimeout(searchStreets, 350);
+      });
+      houseQ.addEventListener("input", () => {
+        clearTimeout(houseTimer);
+        houseTimer = setTimeout(searchHouses, 300);
+      });
       kyiv.replaceChildren(
         el("h5", { text: "Пошук групи за адресою (Київ)" }),
-        field("Вулиця", streetQ),
+        field("Вулиця", streetQ, "Почніть вводити назву (щонайменше 3 літери), потім оберіть із підказок."),
         streetList,
-        field("Будинок", houseQ, "Спочатку оберіть вулицю зі списку."),
+        field("Будинок", houseQ, "Спочатку оберіть вулицю зі списку, потім номер будинку."),
         houseList,
         addrStatus,
       );
 
       const save = () => run("Збереження airmon", async () => {
+        const pointId = point.value;
+        const p = pointId !== "0" ? points.find((x) => String(x.id) === pointId) : null;
         const next = {
           url: base(),
           key: key.value.trim(),
@@ -1018,6 +1080,10 @@
           weather: Math.max(60, Math.round(Number(weatherMin.value) || 15) * 60),
           outages: Math.max(60, Math.round(Number(outagesMin.value) || 5) * 60),
         };
+        if (p) {
+          next.wlat = Number(p.lat);
+          next.wlon = Number(p.lon);
+        }
         if (!next.region || !next.group) throw new Error("Оберіть регіон і групу відключень");
         const json = JSON.stringify(next);
         if (bytes(json) > 255) throw new Error("Налаштування airmon не влізають у 255 символів");
@@ -1027,22 +1093,123 @@
       });
 
       fillRegions();
-      if (base()) loadRegions();
+      if (base()) loadMeta();
 
       return el("div", { class: "sp-wide sp-map-section" }, [
-        field("Адреса airmon", url, "Сервер airmon у мережі, наприклад http://192.168.1.58:8099. Порожньо — картки вимкнені."),
+        field("Адреса airmon", url, "Сервер airmon у мережі, наприклад http://192.168.1.58:8099 або https://airmon.pda.in.ua. Порожньо — картки вимкнені."),
         el("div", { class: "sp-actions sp-wide" }, [
-          el("button", { class: "sp-secondary", type: "button", text: "Оновити регіони", onclick: () => loadRegions() }),
+          el("button", { class: "sp-secondary", type: "button", text: "Оновити списки", onclick: () => loadMeta() }),
         ]),
         status,
-        field("Регіон (домашній)", region, "Для графіка відключень і для погоди за координатами дому."),
-        field("Група відключень (ГПВ)", group, "Для Києва група підбирається за адресою нижче."),
+        field("Область / місто (домашній регіон)", region, "Список з airmon; від нього залежить список груп відключень."),
+        field("Група / зона відключень (ГПВ)", group, "Список груп обраного регіону. Для Києва групу можна знайти за адресою нижче."),
         kyiv,
+        field("Точка погоди", point, "Домашня громада (координати з карти) або будь-яка точка з кешу погоди airmon."),
         field("Ключ API", key, "Надсилається як X-Api-Key, якщо airmon його вимагає."),
         field("Погода, хв", weatherMin, "Як часто оновлювати погоду. Типово 15 хв."),
         field("Відключення, хв", outagesMin, "Як часто оновлювати графік. Типово 5 хв."),
         el("div", { class: "sp-actions sp-wide" }, [
           el("button", { class: "sp-primary", type: "button", text: "Зберегти airmon", onclick: save }),
+        ]),
+      ]);
+    }
+
+    // airmon webhook subscription + No-IP DDNS. The secret is kept on the
+    // device (internal entity) and is never shown in the editor.
+    function webhookSection() {
+      const wh = parseWebhookConfig(state.webhook);
+      const np = parseNoipConfig(state.noip);
+      let savedPass = np.pass || "";
+      const whEnabled = el("input", { type: "checkbox", checked: wh.enabled !== false });
+      const whUrl = el("input", { type: "text", value: wh.url || "", placeholder: "порожньо — LAN IP панелі", spellcheck: "false" });
+      const npEnabled = el("input", { type: "checkbox", checked: np.enabled === true });
+      const npHost = el("input", { type: "text", value: np.host || "", placeholder: "mypanel.ddns.net", spellcheck: "false" });
+      const npUser = el("input", { type: "text", value: np.user || "", placeholder: "email або DDNS-ключ", autocomplete: "off", spellcheck: "false" });
+      const npPass = el("input", { type: "password", value: "", autocomplete: "new-password" });
+      const npInterval = el("input", { type: "number", min: "5", max: "1440", step: "1" });
+      npInterval.value = Math.min(1440, Math.max(5, Math.round(Number(np.interval) || 5)));
+      const passHint = () => {
+        npPass.placeholder = savedPass ? "збережено — порожнє, щоб залишити" : "пароль No-IP";
+      };
+      passHint();
+      const statusBox = el("div", { class: "sp-wide" });
+      const ageText = (s) => s == null || s < 0 ? "—" : s < 60 ? `${s} с тому` : s < 3600 ? `${Math.round(s / 60)} хв тому` : `${Math.round(s / 3600)} год тому`;
+      const refreshStatus = async () => {
+        try {
+          const r = await fetch("/api/airmon/webhook/status", { cache: "no-store" });
+          if (!r.ok) throw new Error(`HTTP ${r.status}`);
+          const data = await r.json();
+          const w = data.webhook || {};
+          const n = data.noip || {};
+          const wText = !w.enabled ? "Вебхук: вимкнено"
+            : w.registered
+              ? `Вебхук: підключено (${w.callback || "LAN IP"})` +
+                (w.last_event_age >= 0 ? ` · остання подія ${ageText(w.last_event_age)}` : "") +
+                ` · подій: ${w.events || 0}`
+              : `Вебхук: очікує реєстрації` +
+                (w.last_error ? ` · ${w.last_error}` : "") +
+                (w.last_http ? ` · HTTP ${w.last_http}` : "");
+          const nText = !n.enabled ? "No-IP: вимкнено"
+            : n.ok
+              ? `No-IP: оновлено${n.last_ip ? ` → ${n.last_ip}` : ""} · ${ageText(n.last_ok_age)}`
+              : n.tried
+                ? `No-IP: помилка${n.last_error ? ` · ${n.last_error}` : ""}`
+                : "No-IP: очікує першої перевірки";
+          statusBox.replaceChildren(
+            el("p", { class: "sp-muted", text: wText }),
+            el("p", { class: "sp-muted", text: nText }),
+          );
+        } catch (e) {
+          statusBox.replaceChildren(el("p", { class: "sp-muted sp-error", text: `Статус недоступний: ${e.message}` }));
+        }
+      };
+      const save = () => run("Збереження вебхука", async () => {
+        const whJson = JSON.stringify({ enabled: whEnabled.checked, url: whUrl.value.trim() });
+        if (bytes(whJson) > 255) throw new Error("Налаштування вебхука не влізають у 255 символів");
+        const host = npHost.value.trim();
+        const user = npUser.value.trim();
+        const pass = npPass.value.trim() || savedPass;
+        if (npEnabled.checked && (!host || !user || !pass)) {
+          throw new Error("Для No-IP заповніть hostname, логін і пароль");
+        }
+        if (host && /\s/.test(host)) throw new Error("Hostname No-IP не має містити пробілів");
+        const interval = Math.min(1440, Math.max(5, Math.round(Number(npInterval.value) || 5)));
+        const npJson = JSON.stringify({ enabled: npEnabled.checked, host, user, pass, interval });
+        if (bytes(npJson) > 255) throw new Error("Налаштування No-IP не влізають у 255 символів");
+        await writeValue(WEBHOOK_PATH, whJson);
+        state.webhook = whJson;
+        await writeValue(NOIP_PATH, npJson);
+        state.noip = npJson;
+        savedPass = pass;
+        npPass.value = "";
+        npInterval.value = interval;
+        passHint();
+        await postAction("/api/airmon/webhook/refresh").catch(() => {});
+        setStatus("Вебхук і No-IP збережено");
+        setTimeout(refreshStatus, 1500);
+      });
+      refreshStatus();
+      return el("div", { class: "sp-wide sp-map-section" }, [
+        el("h5", { text: "Вебхуки airmon" }),
+        el("label", { class: "sp-check sp-wide" }, [
+          whEnabled,
+          el("span", { text: "Отримувати миттєві оновлення від airmon (вебхук)" }),
+        ]),
+        field("Публічний callback URL", whUrl, "Порожньо — LAN-адреса панелі. Для інтернету спочатку створіть підписку в /admin/prospector-webhooks з тим самим URL (No-IP + reverse-proxy)."),
+        el("p", { class: "sp-muted sp-wide", text: "Панель має відкритий веб-редактор без пароля. Не публікуйте порт 80 панелі: відкривайте з інтернету лише /api/airmon/webhook через reverse-proxy або тунель." }),
+        el("h5", { text: "No-IP DDNS" }),
+        el("label", { class: "sp-check sp-wide" }, [
+          npEnabled,
+          el("span", { text: "Оновлювати IP на No-IP (для віддаленого доступу)" }),
+        ]),
+        field("Ім'я хоста (hostname)", npHost, "Наприклад, mypanel.ddns.net; ім'я хоста створюється в кабінеті No-IP."),
+        field("Логін No-IP", npUser, "Email/логін або DDNS-ключ з кабінету No-IP."),
+        field("Пароль No-IP", npPass, "Порожнє — залишити збережений. У редакторі не показується."),
+        field("Інтервал оновлення, хв", npInterval, "Мінімум 5 хв."),
+        statusBox,
+        el("div", { class: "sp-actions sp-wide" }, [
+          el("button", { class: "sp-primary", type: "button", text: "Зберегти вебхук і No-IP", onclick: save }),
+          el("button", { class: "sp-secondary", type: "button", text: "Оновити статус", onclick: refreshStatus }),
         ]),
       ]);
     }
@@ -1055,7 +1222,9 @@
       const key = el("input", { type: "text", value: cfg.key || "", placeholder: "не обовʼязково (X-API-Key)" });
       const color = el("input", { type: "text", value: cfg.color || "3BA7FF", maxlength: "6" });
       const marker = el("input", { type: "checkbox", checked: cfg.marker !== false });
-      const homeText = el("input", { type: "text", value: cfg.home || "", readonly: "", class: "sp-map-home" });
+      const homeText = el("input", { type: "hidden", value: cfg.home || "" });
+      const homeOblast = el("select");
+      const homeHromada = el("select");
       const status = el("p", { class: "sp-muted sp-wide" });
       const host = el("div", { class: "sp-map-host", text: "Завантаження карти…" });
       const summary = el("div", { class: "sp-map-summary", hidden: "" });
@@ -1063,6 +1232,40 @@
       let bin = null;
       let levels = "";
       let home = cfg.home || "";
+
+      const fillHromadas = (code, selectedName) => {
+        if (!bin) return;
+        const o = bin.oblastCodes.indexOf(code);
+        const names = bin.hromadas.filter((h) => h.oblast === o).map((h) => h.name)
+          .sort((a, b) => a.localeCompare(b, "uk"));
+        homeHromada.replaceChildren(...names.map((n) => el("option", { value: n, text: n })));
+        if (selectedName && names.includes(selectedName)) homeHromada.value = selectedName;
+        if (names.length) {
+          home = `${code}|${homeHromada.value}`;
+          homeText.value = home;
+        }
+      };
+      const syncHomeSelects = () => {
+        if (!bin) return;
+        const codes = [...new Set(bin.hromadas.map((h) => bin.oblastCodes[h.oblast]))]
+          .sort((a, b) => (MAP_OBLAST_NAMES[a] || a).localeCompare(MAP_OBLAST_NAMES[b] || b, "uk"));
+        homeOblast.replaceChildren(...codes.map((c) => el("option", { value: c, text: MAP_OBLAST_NAMES[c] || c })));
+        const parts = (home || "").split("|");
+        const code = parts[0] && codes.includes(parts[0]) ? parts[0] : (codes[0] || "");
+        homeOblast.value = code;
+        fillHromadas(code, parts[1] || "");
+      };
+      homeOblast.addEventListener("change", () => {
+        fillHromadas(homeOblast.value, "");
+        if (bin) paint();
+      });
+      homeHromada.addEventListener("change", () => {
+        if (homeOblast.value && homeHromada.value) {
+          home = `${homeOblast.value}|${homeHromada.value}`;
+          homeText.value = home;
+          if (bin) paint();
+        }
+      });
 
       const homeIndex = () => {
         if (!bin || !home) return -1;
@@ -1138,6 +1341,7 @@
           if (id < 0) return;
           home = `${bin.oblastCodes[bin.hromadas[id].oblast]}|${bin.hromadas[id].name}`;
           homeText.value = home;
+          syncHomeSelects();
           paint();
         });
         host.replaceChildren(canvas, el("p", {
@@ -1169,6 +1373,7 @@
       loadMapBin()
         .then((data) => {
           bin = data;
+          syncHomeSelects();
           paint();
           return refreshLevels();
         })
@@ -1199,7 +1404,8 @@
         field("Опитування, хв", interval, "Типово 1 хв — для LAN-фіда. Для прямого фіда map.megainet.art без ключа — 10 хв."),
         field("Ключ API", key, "Надсилається як X-API-Key, якщо фід його вимагає."),
         el("label", { class: "sp-check sp-wide" }, [marker, el("span", { text: "Показувати позначку домашньої громади" })]),
-        field("Домашня громада", homeText, "Клікніть по карті нижче, щоб змінити."),
+        field("Область", homeOblast, "Домашня область для позначки та погоди (якщо не вибрано іншу точку)."),
+        field("Громада", homeHromada, "Домашня громада; також можна клікнути по карті нижче."),
         field("Колір позначки", color, "Шість шістнадцяткових цифр, без #."),
         status,
         host,
@@ -1313,6 +1519,8 @@
           mapSection(),
           el("h4", { class: "sp-wide sp-section", text: "Погода, відключення та стан (airmon)" }),
           airmonSection(),
+          el("h4", { class: "sp-wide sp-section", text: "Вебхуки airmon і No-IP" }),
+          webhookSection(),
           el("h4", { class: "sp-wide sp-section", text: "Пристрій" }),
           el("p", { class: "sp-muted", text: info || "Немає даних" }),
           el("div", { class: "sp-actions" }, [
@@ -1404,6 +1612,8 @@
       state.alarm = String(await readValue(ALARM_PATH).catch(() => ""));
       state.map = String(await readValue(MAP_PATH).catch(() => ""));
       state.airmon = String(await readValue(AIRMON_PATH).catch(() => ""));
+      state.webhook = String(await readValue(WEBHOOK_PATH).catch(() => ""));
+      state.noip = String(await readValue(NOIP_PATH).catch(() => ""));
       setStatus("");
       render();
       renderScreenBox();

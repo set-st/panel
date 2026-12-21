@@ -141,10 +141,33 @@ def main() -> int:
                 self.end_headers()
                 self.wfile.write(alerts)
                 return
+            if self.path.split("?")[0] == "/favicon.ico":
+                self.send_response(204)
+                self.end_headers()
+                return
+            if self.path.split("?")[0] == "/api/airmon/webhook/status":
+                body = json.dumps({
+                    "webhook": {
+                        "enabled": True, "registered": False, "callback": "http://192.168.1.178/api/airmon/webhook",
+                        "last_http": 0, "last_attempt_age": -1, "last_ok_age": -1, "last_event_age": -1,
+                        "events": 0, "secret_present": False, "last_error": "demo",
+                    },
+                    "noip": {
+                        "enabled": False, "host": "", "user_set": False, "pass_set": False, "interval": 5,
+                        "ok": False, "tried": False, "last_http": 0, "last_attempt_age": -1,
+                        "last_ok_age": -1, "last_ip": "", "last_error": "", "events": 0,
+                    },
+                }).encode()
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+                return
             super().do_GET()
 
         def do_POST(self) -> None:  # noqa: N802
-            if self.path.split("?")[0] == "/api/map/refresh":
+            if self.path.split("?")[0] in ("/api/map/refresh", "/api/airmon/webhook/refresh"):
                 body = b'{"ok":true}'
                 self.send_response(200)
                 self.send_header("Content-Type", "application/json")
@@ -152,7 +175,7 @@ def main() -> int:
                 self.end_headers()
                 self.wfile.write(body)
                 return
-            self.send_error(405, 'only /api/map/refresh accepts POST')
+            self.send_error(405, 'only /api/map/refresh and /api/airmon/webhook/refresh accept POST')
 
         def log_message(self, fmt: str, *a) -> None:
             print(f"{self.address_string()} {fmt % a}")

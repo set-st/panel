@@ -71,6 +71,10 @@ interval:
 
           panel_map::setup(id(http_map));  // idempotent: PSRAM tables + home hromada
           panel_airmon::set_rssi(id(wifi_rssi).state, id(wifi_rssi).has_state());  // info card
+          auto webhook_secret = panel_webhook::tick(id(http_map), id(panel_webhook_secret).state);
+          if (!webhook_secret.empty()) {
+            id(panel_webhook_secret).make_call().set_value(webhook_secret).perform();
+          }
           panel_cards::tick();  // chart history, feed polling, map redraw
 
           // Wake the screen when an air alarm starts or gets worse.

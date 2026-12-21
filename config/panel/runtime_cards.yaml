@@ -14,6 +14,7 @@ esphome:
     - config/panel/panel_map.h
     - config/panel/map_web.h
     - config/panel/panel_airmon.h
+    - config/panel/panel_webhook.h
     - config/panel/panel_cards.h
 
 api:
@@ -70,7 +71,51 @@ text:
     icon: "mdi:weather-partly-cloudy"
     on_value:
       then:
-        - lambda: 'panel_airmon::apply_config(x);'
+        - lambda: 'panel_airmon::apply_config(x); panel_webhook::request_webhook_refresh();'
+
+  - platform: template
+    name: "Panel Airmon Webhook"
+    id: panel_webhook_config
+    mode: text
+    min_length: 0
+    max_length: 255
+    optimistic: true
+    restore_value: true
+    initial_value: '{"enabled":true,"url":""}'
+    entity_category: config
+    disabled_by_default: true
+    icon: "mdi:webhook"
+    on_value:
+      then:
+        - lambda: 'panel_webhook::apply_webhook_config(x);'
+
+  - platform: template
+    name: "Panel Airmon No-IP"
+    id: panel_noip_config
+    mode: text
+    min_length: 0
+    max_length: 255
+    optimistic: true
+    restore_value: true
+    initial_value: '{"enabled":false,"host":"","user":"","pass":"","interval":5}'
+    entity_category: config
+    disabled_by_default: true
+    icon: "mdi:dns-outline"
+    on_value:
+      then:
+        - lambda: 'panel_webhook::apply_noip_config(x);'
+
+  - platform: template
+    name: "Panel Airmon Webhook Secret"
+    id: panel_webhook_secret
+    mode: password
+    min_length: 0
+    max_length: 255
+    optimistic: true
+    restore_value: true
+    initial_value: ""
+    internal: true
+    entity_category: config
 
   - platform: template
     name: "Panel Map"

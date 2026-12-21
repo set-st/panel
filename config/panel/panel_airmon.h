@@ -1,13 +1,15 @@
 #pragma once
 // airmon data for the panel's weather, outages and info cards (the same
 // pages the Prospector display has). Talks to airmon over the LAN:
-//   GET {url}/api/v1/weather/coords/{lat}/{lon}   home hromada coordinates
+//   GET {url}/api/v1/weather/coords/{lat}/{lon}   home hromada (or chosen point)
 //   GET {url}/api/v1/regions/{region}/groups/{group}   outage schedule
 //
 // Settings come from the "Panel Airmon" text entity (JSON):
 //   {"url":"http://<airmon>:8099","key":"","region":"kyiv-region",
-//    "group":"GPV1.1","weather":900,"outages":300}
+//    "group":"GPV1.1","weather":900,"outages":300,"wlat":50.45,"wlon":30.52}
 // weather and outages are intervals in seconds. "key" is sent as X-Api-Key.
+// wlat/wlon (optional) select a weather point from airmon's cached points;
+// when absent the home hromada coordinates from the map are used.
 // Empty url = no fetching; the cards then say that nothing is configured.
 //
 // Bodies are read into PSRAM (internal RAM is tight, see CLAUDE.md) and only
@@ -46,6 +48,8 @@ struct Config {
   std::string group = "GPV1.1";
   uint32_t weather_ms = 900000;
   uint32_t outages_ms = 300000;
+  float weather_lat = NAN;
+  float weather_lon = NAN;
 };
 
 struct Day {
@@ -149,7 +153,8 @@ inline char *download(const std::string &url, size_t *out_len, int *http_code) {
 }
 
 inline bool fetch_weather() {
-  const float lat = panel_map::g_home_lat, lon = panel_map::g_home_lon;
+  const float lat = !std::isnan(config().weather_lat) ? config().weather_lat : panel_map::g_home_lat;
+  const float lon = !std::isnan(config().weather_lon) ? config().weather_lon : panel_map::g_home_lon;
   if (std::isnan(lat) || std::isnan(lon)) {
     ESP_LOGW(TAG, "weather: no home coordinates yet");
     return false;
@@ -279,6 +284,12 @@ inline bool fetch_outages() {
   return true;
 }
 
+// Ask the next tick to refresh both cards right away (airmon webhook).
+inline void request_refresh() {
+  g_next_weather = 0;
+  g_next_outages = 0;
+}
+
 // One request per call at most, and never in the same second as the alert
 // map (they share the HTTP component). A failure retries after RETRY_MS.
 inline void tick() {
@@ -316,6 +327,16 @@ inline bool apply_config(const std::string &json) {
   uint32_t w = doc["weather"] | 0, o = doc["outages"] | 0;
   if (w >= 60) cfg.weather_ms = w * 1000UL;
   if (o >= 60) cfg.outages_ms = o * 1000UL;
+  if (doc["wlat"].is<float>() && doc["wlon"].is<float>()) {
+    const float lat = doc["wlat"].as<float>(), lon = doc["wlon"].as<float>();
+    if (lat >= -90.f && lat <= 90.f && lon >= -180.f && lon <= 180.f) {
+      cfg.weather_lat = lat;
+      cfg.weather_lon = lon;
+    }
+  } else {
+    cfg.weather_lat = NAN;
+    cfg.weather_lon = NAN;
+  }
   // fetch again soon with the new address
   g_next_weather = 0;
   g_next_outages = 0;

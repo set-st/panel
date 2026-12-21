@@ -101,6 +101,10 @@ Storage (all `text` entities, category *config*, hidden in HA by default):
 * `Panel Header Sensor` — entity id
 * `Panel Alarm Sensor` — entity id of the region's Ukraine Alarm "Air" sensor
 * `Panel Map` — alert-map settings as JSON: feed URL, poll interval, optional API key, home hromada, marker colour
+* `Panel Airmon` — airmon URL/key, home region and outage group, weather point (`wlat`/`wlon`), refresh intervals
+* `Panel Airmon Webhook` — `{"enabled":true,"url":""}`; empty `url` uses the panel's LAN IP
+* `Panel Airmon Webhook Secret` — internal entity (not exposed in HA/editor) holding the HMAC secret returned by airmon
+* `Panel Airmon No-IP` — `{"enabled":false,"host":"","user":"","pass":"","interval":5}`
 
 **Required once in Home Assistant:** *Settings → Devices & services → ESPHome → (this panel) → Configure →* enable **Allow the device to perform Home Assistant actions**. Without it toggles and actions are ignored.
 
@@ -243,6 +247,16 @@ The result is printed in the config dump (`esphome logs` → `GT911 Touchscreen:
 
 ### airmon: погода, відключення, пошук групи
 
-Дані для карток «Погода», «Відключення» і «Інфо» панель бере з airmon у мережі. Налаштування — у «Налаштування панелі → Погода, відключення та стан (airmon)»: адреса airmon, регіон (домашній) і група ГПВ зі списків airmon, ключ API (якщо потрібен), інтервали. Для Києва група знаходиться за адресою: оберіть вулицю, потім будинок. Редактор бере списки прямо з airmon (сервер дозволяє читання з браузера для цих публічних шляхів).
+Дані для карток «Погода», «Відключення» і «Інфо» панель бере з airmon у мережі. Налаштування — у «Налаштування панелі → Погода, відключення та стан (airmon)»: адреса airmon, область/місто (домашній регіон) і група/зона відключень ГПВ зі списків airmon, точка погоди (домашня громада або будь-яка точка з кешу airmon), ключ API (якщо потрібен), інтервали. Для Києва група знаходиться за адресою: оберіть вулицю (від 3 літер), потім будинок. У налаштуваннях карти домашню громаду можна вибрати зі списків області/громади або кліком по карті. Редактор бере списки прямо з airmon (сервер дозволяє читання з браузера для цих публічних шляхів).
 
-Текстова сутність «Panel Airmon» (JSON, до 255 символів): `{"url":"http://<airmon>:8099","key":"","region":"kyiv-region","group":"GPV1.1","weather":900,"outages":300}`. Адреса в репозиторій не потрапляє: її задають на пристрої.
+Текстова сутність «Panel Airmon» (JSON, до 255 символів): `{"url":"http://<airmon>:8099","key":"","region":"kyiv-region","group":"GPV1.1","weather":900,"outages":300}`; для окремої точки погоди додаються `"wlat":50.45,"wlon":30.52`. Адреса в репозиторій не потрапляє: її задають на пристрої.
+
+### airmon: вебхуки та No-IP
+
+Панель може сама підписатися на миттєві вебхуки airmon (як Prospector): вона реєструється на `POST {airmon}/api/v1/prospector/webhook/subscribe` зі своєю адресою (LAN IP або публічний `url`), зберігає отриманий секрет у внутрішній сутності `Panel Airmon Webhook Secret` і приймає підписаний `POST /api/airmon/webhook` (HMAC-SHA256, timestamp ±5 хв). Кожна валідна подія одразу перезапускає опитування карти тривог, погоди й відключень. Статус підписки та No-IP показує `GET /api/airmon/webhook/status` (редактор також має кнопки «Зберегти вебхук і No-IP» та «Оновити статус»).
+
+`Panel Airmon Webhook`: `{"enabled":true,"url":""}` — порожній `url` означає `http://<LAN-IP панелі>/api/airmon/webhook`. Для публічної адреси (No-IP + reverse-proxy/тунель) спочатку створіть підписку в airmon у `/admin/prospector-webhooks` з тим самим URL, потім вкажіть його тут.
+
+`Panel Airmon No-IP`: `{"enabled":false,"host":"","user":"","pass":"","interval":5}` — клієнт `GET https://dynupdate.no-ip.com/nic/update?hostname=<host>` з Basic Auth; інтервал 5–1440 хв, оновлення на старті/зміні налаштувань і за інтервалом.
+
+**Безпека:** вбудований веб-редактор панелі працює без автентифікації. Не відкривайте порт 80 панелі в інтернет: для публічного вебхука відкривайте лише `/api/airmon/webhook` через reverse-proxy (nginx/Caddy) або тунель. No-IP оновлює лише DNS-ім'я і не захищає редактор. Пароль No-IP не показується в редакторі після збереження, але, як і ключ API, зберігається в сутностях пристрою (доступних у LAN/HA) — не комітьте його в репозиторій.
