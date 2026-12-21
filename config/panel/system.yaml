@@ -69,7 +69,9 @@ interval:
             lv_label_set_text(id(top_date_label), now.strftime("%d.%m.%Y").c_str());
           }
 
-          panel_cards::tick();  // chart history
+          panel_map::setup(id(http_map));  // idempotent: PSRAM tables + home hromada
+          panel_airmon::set_rssi(id(wifi_rssi).state, id(wifi_rssi).has_state());  // info card
+          panel_cards::tick();  // chart history, feed polling, map redraw
 
           // Wake the screen when an air alarm starts or gets worse.
           static int last_alarm = 0;

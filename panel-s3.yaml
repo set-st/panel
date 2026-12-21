@@ -102,7 +102,11 @@ web_server:
   ota: false
 
 http_request:
+  id: http_map
   verify_ssl: true
+  # the alerts feed is ~140 KB over TLS
+  timeout: 30s
+  watchdog_timeout: 60s
 
 ota:
   # LAN uploads (esphome run / HA dashboard). The password is set at runtime to

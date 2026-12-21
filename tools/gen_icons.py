@@ -39,7 +39,9 @@ ALIASES = {
 }
 
 # Glyphs used by panel_cards.h directly (type defaults), always compiled in.
-REQUIRED = ["lightbulb", "gauge", "gesture-tap-button", "folder-outline", "alarm-light", "chart-line"]
+REQUIRED = ["lightbulb", "gauge", "gesture-tap-button", "folder-outline", "alarm-light", "chart-line",
+            "weather-partly-cloudy", "power-plug-off", "information-outline", "weather-sunny", "weather-night",
+            "weather-cloudy", "weather-fog", "weather-rainy", "weather-snowy", "weather-lightning"]
 
 JS_BEGIN, JS_END = "// <generated:icons>", "// </generated:icons>"
 CSS_BEGIN, CSS_END = "/* <generated:icon-font> */", "/* </generated:icon-font> */"

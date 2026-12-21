@@ -7,6 +7,13 @@ esphome:
     - -DLV_USE_CHART=1  # chart cards (created from C++, not from YAML)
   includes:
     - config/panel/panel_icons.h
+    # alert map (tools/gen_map.py output + the feed renderer)
+    - config/panel/map_tables.h
+    - config/panel/map_small.h
+    - config/panel/map_big.h
+    - config/panel/panel_map.h
+    - config/panel/map_web.h
+    - config/panel/panel_airmon.h
     - config/panel/panel_cards.h
 
 api:
@@ -48,6 +55,38 @@ text:
     on_value:
       then:
         - lambda: 'panel_cards::set_header_entity(x);'
+
+  - platform: template
+    name: "Panel Airmon"
+    id: panel_airmon_config
+    mode: text
+    min_length: 0
+    max_length: 255
+    optimistic: true
+    restore_value: true
+    initial_value: '{"url":"","key":"","region":"kyiv-region","group":"GPV1.1","weather":900,"outages":300}'
+    entity_category: config
+    disabled_by_default: true
+    icon: "mdi:weather-partly-cloudy"
+    on_value:
+      then:
+        - lambda: 'panel_airmon::apply_config(x);'
+
+  - platform: template
+    name: "Panel Map"
+    id: panel_map_config
+    mode: text
+    min_length: 0
+    max_length: 255
+    optimistic: true
+    restore_value: true
+    initial_value: '{"url":"https://map.megainet.art/api/alerts.php","interval":60,"home":"UA-32|Феодосіївська","color":"3BA7FF","marker":true}'
+    entity_category: config
+    disabled_by_default: true
+    icon: "mdi:map-marker-radius"
+    on_value:
+      then:
+        - lambda: 'panel_map::apply_config(x);'
 
   - platform: template
     name: "Panel Alarm Sensor"

@@ -5,3 +5,6 @@
 /secrets.yaml
 /panel-local.yaml
 /panel-migrate.yaml
+# Downloaded COD-AB boundaries (47 MB); tools/preview_map_*.png are documentation
+/tools/data/
+__pycache__/

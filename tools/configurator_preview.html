@@ -28,10 +28,12 @@
       "text/Panel Card 5": "toggle;light.hall;Коридор;lightbulb;1;1",
       "text/Panel Card 6": "alarm;alarm;;;0;2",
       "text/Panel Card 7": "chart;sensor.solar_power;Сонце;;0;2;6",
+      "text/Panel Card 8": "map;map;;;0;3",
       "text/Panel Header Sensor": "sensor.outside_temperature",
       "number/Screen Brightness": "80",
       "number/Screen Sleep Timeout": "60",
       "text/Panel Alarm Sensor": "binary_sensor.kyivska_oblast_air",
+      "text/Panel Map": '{"url":"https://map.megainet.art/api/alerts.php","interval":60,"home":"UA-32|Феодосіївська","color":"3BA7FF","marker":true}',
       "switch/Antiburn": false,
       "sensor/WiFi Signal": "-58",
       "sensor/Internal Battery Percentage": "87",
@@ -40,8 +42,11 @@
     const save = (s) => localStorage.setItem(KEY, JSON.stringify(s));
 
     // Emulates the ESPHome web_server REST API used by configurator.js.
+    // /api/* (the alert map) is served by tools/preview_server.py, not emulated.
+    const realFetch = window.fetch.bind(window);
     window.fetch = async (url, opts = {}) => {
       const u = new URL(url, "http://device");
+      if (u.pathname.startsWith("/api/")) return realFetch(url, opts);
       const parts = u.pathname.split("/").filter(Boolean).map(decodeURIComponent);
       const key = `${parts[0]}/${parts[1]}`;
       const store = load();
@@ -113,6 +118,11 @@
       if (location.hash === "#settings") setTimeout(() => {
         document.querySelector(".sp-screen").open = true;
         document.querySelector(".sp-screen").scrollIntoView();
+      }, 800);
+      if (location.hash === "#map") setTimeout(() => {
+        document.querySelector(".sp-screen").open = true;
+        document.querySelector(".sp-screen").scrollIntoView();
+        setTimeout(() => document.querySelector(".sp-map")?.scrollIntoView({ block: "center" }), 1200);
       }, 800);
       if (location.hash === "#search") setTimeout(() => {
         document.querySelector(".sp-add").click();

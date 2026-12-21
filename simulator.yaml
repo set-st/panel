@@ -15,6 +15,13 @@ host:
 
 api:
 
+# The alert map feed (map.megainet.art) is fetched by panel_map.h through this
+# component; the panel-s3 firmware declares the same id.
+http_request:
+  id: http_map
+  verify_ssl: true
+  timeout: 30s
+
 logger:
   level: DEBUG
 

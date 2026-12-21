@@ -80,6 +80,9 @@ Open the panel's IP address in a browser — the page is the panel editor:
   * **Дія** — runs a `scene`, `script`, `automation`, `button` or `input_button`.
   * **Перехід на сторінку** — opens another page; the back button returns.
   * **Повітряна тривога** — Ukraine Alarm status: green «НЕБО ЧИСТЕ», yellow for drones only (Air (yellow)), red for ballistics (Air (red)), a general air alarm or other threats; lists the active threats.
+  * **Погода** — поточна погода для домашньої громади і 3 дні (airmon). Великий розмір — із прогнозом по днях.
+  * **Відключення** — полоса графіка на сьогодні (і на завтра, якщо опубліковано), поточний стан, найближче вікно. Група береться з «Панель airmon».
+  * **Інфо** — Wi-Fi і давність даних тривог, погоди та відключень.
   * **Годинник** — time and date (Ukrainian weekday and month) on a transparent card; the digits use the largest size that fits (56/110/200 px), so «На всю сторінку» makes a big wall clock. Time comes from SNTP; `--:--` until synced.
 * **Sizes** — 1×1, 2×1, 2×2, full width or the whole page (all columns × visible rows). The grid adapts to the screen: 4 columns on wide displays (3 or 2 on narrower ones), 3 rows visible, scrolls if there are more.
 * **Налаштування панелі** — brightness, sleep timeout, anti-burn-in now, status-bar sensor, air-alarm sensor, Wi‑Fi / battery info, restart.
@@ -97,6 +100,7 @@ Storage (all `text` entities, category *config*, hidden in HA by default):
 * `Panel Card N` — `type;entity;label;icon;page;size`
 * `Panel Header Sensor` — entity id
 * `Panel Alarm Sensor` — entity id of the region's Ukraine Alarm "Air" sensor
+* `Panel Map` — alert-map settings as JSON: feed URL, poll interval, optional API key, home hromada, marker colour
 
 **Required once in Home Assistant:** *Settings → Devices & services → ESPHome → (this panel) → Configure →* enable **Allow the device to perform Home Assistant actions**. Without it toggles and actions are ignored.
 
@@ -114,6 +118,73 @@ It regenerates `config/panel/icon_glyphs.yaml` (glyphs of the `mdi_36` font), `c
 The web server uses plain local HTTP without auth. Keep the panel on a trusted LAN.
 
 The simulator has no web server (not supported on the host platform); set its text entities through Home Assistant.
+
+### Alert map by hromada
+
+A **Карта тривог** card draws the whole country, coloured per hromada: green
+peaceful, yellow threat, red alert, grey for Crimea and Sevastopol (the feed has
+no data for them). The home hromada carries a marker. A tap opens the same map
+full page (1024x500, one raster pixel per screen pixel) with a legend and a close
+button; tapping a hromada highlights it and shows its card — name, oblast, level
+and how long the level has lasted. A tap outside Ukraine clears the card, the
+next one closes the map.
+
+![Alert map](tools/preview_map_big.png)
+
+The feed is `https://map.megainet.art/api/alerts.php` — the same source the
+Prospector display uses — or the Prospector's own `/api/feed` on the LAN (see
+below). The panel polls **once a minute**: that costs nothing with the LAN feed,
+while a direct megainet feed needs one request per 10 minutes and a Pro key
+(«Ключ API», sent as `X-API-Key`) — the anonymous tier allows **300 requests per
+day**. The megainet response is ~140 KB: it is read into a PSRAM buffer and
+filtered with ArduinoJson, only the level and start time of each hromada are
+kept.
+
+Another device on the same LAN can supply the data instead: the **Prospector**
+display already spends the quota and maps zones to hromadas, and exposes
+`GET http://<prospector>/api/feed` — a ~2 KB JSON with one digit per hromada in
+the same order (`{"valid":true,"age":91,"red":235,"yellow":8,"levels":"0002…"}`).
+Put that URL into «Адреса фіда» and the panel spends no quota at all; polling can
+be as short as a minute, the freshness is then the Prospector's own interval.
+The hromada order of both firmwares comes from the same COD-AB file
+(`tools/genmap.py` / `tools/gen_map.py`) and is identical — 1769 of 1769
+positions were compared. With this feed the panel learns the level changes
+itself, so the «скільки триває» in a hromada card starts from the first poll that
+saw the change (the direct feed carries real start times). Keep the Prospector's
+own *Вхід в адмінку* off: when it is on, `/api/feed` asks for basic auth and the
+panel cannot log in.
+
+Everything about the map is in *Налаштування панелі → Карта тривог*: feed URL,
+interval, key, the home hromada (click it on the map in the editor), the marker
+colour and whether to show the marker. The card itself is added like any other
+card: type «Карта тривог»; the entity field is not used.
+
+The source is stored in the device's NVS, so it can be re-pointed at any time —
+for example when the Prospector moves to another address — without rebuilding
+the firmware: edit «Адреса фіда», press «Зберегти карту» and then «Перевірити
+джерело зараз». The check asks the panel to fetch immediately (`POST
+/api/map/refresh`) and then shows the HTTP status and the age of the data, so a
+typo or an unreachable host is visible right away instead of after the next poll.
+The line under the buttons always shows the saved source and interval.
+
+The map is baked into the firmware, not downloaded: `tools/gen_map.py`
+rasterises the official OCHA COD-AB boundaries (27 oblasts, 139 raions, 1769
+hromadas) into two rasters — 252x168 for the tile and 751x500 with hromada
+borders for the full-page view and the editor. Both are RLE-compressed with a
+per-row index so the firmware can crop a window and hit-test a point without
+decoding the whole map. Regenerate after changing the projection or the aliases:
+
+```bash
+python3 tools/gen_map.py            # writes config/panel/map_*.h + previews
+```
+
+The editor gets the same data from the device: `GET /api/map.bin` (raster,
+hromada table, ~230 KB, streamed from flash) and `GET /api/alerts` (current
+levels + feed status). To look at the editor without a panel:
+
+```bash
+python3 tools/preview_server.py     # then open .../configurator_preview.html#map
+```
 
 ### 1. Touchscreen I2C address and start-up (GT911)
 The GT911 selects its I2C address (0x5D with INT low) when released from reset. The reset sequence, address selection and retries are handled by the local driver copy in `components/gt911` — see [Touchscreen (GT911) start-up](#touchscreen-gt911-start-up).
@@ -169,3 +240,9 @@ On this board the GT911 RESET line goes through the CH32V003 I2C IO expander and
 * retries reset + probe up to 5 times.
 
 The result is printed in the config dump (`esphome logs` → `GT911 Touchscreen: … Setup: OK after N attempt(s)`). When upgrading ESPHome, compare the copy with the new upstream driver.
+
+### airmon: погода, відключення, пошук групи
+
+Дані для карток «Погода», «Відключення» і «Інфо» панель бере з airmon у мережі. Налаштування — у «Налаштування панелі → Погода, відключення та стан (airmon)»: адреса airmon, регіон (домашній) і група ГПВ зі списків airmon, ключ API (якщо потрібен), інтервали. Для Києва група знаходиться за адресою: оберіть вулицю, потім будинок. Редактор бере списки прямо з airmon (сервер дозволяє читання з браузера для цих публічних шляхів).
+
+Текстова сутність «Panel Airmon» (JSON, до 255 символів): `{"url":"http://<airmon>:8099","key":"","region":"kyiv-region","group":"GPV1.1","weather":900,"outages":300}`. Адреса в репозиторій не потрапляє: її задають на пристрої.

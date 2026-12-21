@@ -44,6 +44,8 @@
 #include "esp_heap_caps.h"
 #endif
 #include "panel_icons.h"
+#include "panel_map.h"
+#include "panel_airmon.h"
 
 namespace panel_cards {
 
@@ -78,6 +80,22 @@ struct Widgets {
   lv_chart_series_t *series = nullptr;
   lv_obj_t *clock_time = nullptr;  // created on demand for clock cards
   lv_obj_t *clock_date = nullptr;
+  // map card: an LVGL image over a PSRAM RGB565 buffer
+  lv_obj_t *map_img = nullptr;
+  lv_image_dsc_t *map_dsc = nullptr;
+  uint16_t *map_buf = nullptr;
+  int map_alloc_w = 0, map_alloc_h = 0;  // size the buffer was allocated for
+  int map_w = 0, map_h = 0;
+  uint32_t map_rev = 0;
+  bool map_blink = false;
+  // airmon cards (weather, outages, info): text lines under the title, and
+  // the outage bar as an image over a PSRAM RGB565 buffer
+  lv_obj_t *box = nullptr;
+  std::vector<lv_obj_t *> lines;
+  lv_obj_t *bar_img = nullptr;
+  lv_image_dsc_t *bar_dsc = nullptr;
+  uint16_t *bar_buf = nullptr;
+  int bar_alloc_w = 0, bar_alloc_h = 0;
 };
 
 // Chart history: CHART_POINTS buckets over the period, each the average of the
@@ -206,6 +224,10 @@ inline const char *icon_glyph(const Card &c) {
   if (c.type == "subpage") return find_icon("folder-outline");
   if (c.type == "alarm") return find_icon("alarm-light");
   if (c.type == "chart") return find_icon("chart-line");
+  if (c.type == "map") return find_icon("map-marker-radius");
+  if (c.type == "weather") return find_icon("weather-partly-cloudy");
+  if (c.type == "outages") return find_icon("power-plug-off");
+  if (c.type == "info") return find_icon("information-outline");
   return find_icon("lightbulb");
 }
 
@@ -542,6 +564,452 @@ inline void render_clock(int i) {
   lv_obj_align_to(w.clock_date, w.clock_time, LV_ALIGN_OUT_BOTTOM_MID, 0, 0);
 }
 
+
+// -------------------------------------------------------------------- map
+
+// The "map" card shows the country map from panel_map.h; a tap opens a
+// full-page overlay with the same map, a legend and the tapped hromada's card.
+struct MapOverlay {
+  lv_obj_t *root = nullptr;
+  lv_obj_t *img = nullptr;
+  lv_obj_t *legend = nullptr;
+  lv_obj_t *info = nullptr;
+  lv_obj_t *name = nullptr;
+  lv_obj_t *sub = nullptr;
+  lv_image_dsc_t dsc;
+  uint16_t *buf = nullptr;
+  int alloc_w = 0, alloc_h = 0;
+  int w = 0, h = 0;
+  int sel = -1;
+};
+inline MapOverlay g_map;
+
+// Renders the raster into the PSRAM buffer and points the image at it.
+inline void map_render_into(lv_obj_t *img, lv_image_dsc_t &dsc, uint16_t *&buf, int &alloc_w, int &alloc_h, int w,
+                            int h, bool big, int sel) {
+  const size_t bytes = (size_t) w * h * 2;
+  // the card is resized after the grid is laid out, so the surface may grow
+  if (buf == nullptr || alloc_w != w || alloc_h != h) {
+    if (buf != nullptr) panel_map::pfree(buf);
+    buf = static_cast<uint16_t *>(panel_map::pmalloc(bytes));
+    alloc_w = w;
+    alloc_h = h;
+    if (buf == nullptr) {
+      ESP_LOGE("panel_cards", "no PSRAM for a %dx%d map", w, h);
+      return;
+    }
+  }
+  panel_map::render(buf, w, h, big, sel);
+  memset(&dsc, 0, sizeof(dsc));
+  dsc.header.magic = LV_IMAGE_HEADER_MAGIC;
+  dsc.header.w = w;
+  dsc.header.h = h;
+  dsc.header.cf = LV_COLOR_FORMAT_RGB565;
+  dsc.header.stride = w * 2;
+  dsc.data = reinterpret_cast<const uint8_t *>(buf);
+  dsc.data_size = bytes;
+  lv_image_set_src(img, &dsc);
+}
+
+// The big raster carries hromada borders; the small one is for the tile.
+inline bool map_wants_big(int width) { return width >= 380; }
+
+// our palette is RGB565, LVGL wants RGB888
+inline lv_color_t map_color(uint16_t c) {
+  const uint32_t r = (c >> 11) & 0x1F, g = (c >> 5) & 0x3F, b = c & 0x1F;
+  return lv_color_hex((r * 255 / 31) << 16 | (g * 255 / 63) << 8 | (b * 255 / 31));
+}
+
+inline void map_overlay_refresh();
+
+inline void map_overlay_click(lv_event_t *e) {
+  lv_indev_t *indev = lv_indev_active();
+  if (indev == nullptr || g_map.root == nullptr) return;
+  lv_point_t point;
+  lv_indev_get_point(indev, &point);
+  lv_area_t area;
+  lv_obj_get_coords(g_map.root, &area);
+  const int hit = panel_map::hromada_at(point.x - area.x1, point.y - area.y1, g_map.w, g_map.h, true);
+  if (hit < 0) {
+    // a tap outside Ukraine closes the hromada card first, then the map
+    if (g_map.sel >= 0) {
+      g_map.sel = -1;
+      map_overlay_refresh();
+      return;
+    }
+    lv_obj_add_flag(g_map.root, LV_OBJ_FLAG_HIDDEN);
+    g_map.sel = -1;
+    return;
+  }
+  g_map.sel = hit;
+  map_overlay_refresh();
+}
+
+inline void map_overlay_close_click(lv_event_t *e) {
+  if (g_map.root == nullptr) return;
+  lv_obj_add_flag(g_map.root, LV_OBJ_FLAG_HIDDEN);
+  g_map.sel = -1;
+}
+
+inline void map_duration(int hromada, char *buf, size_t size) {
+  buf[0] = 0;
+  if (hromada < 0 || panel_map::g_since == nullptr || panel_map::g_since[hromada] == 0) return;
+  const time_t now = ::time(nullptr);
+  if (now <= 1700000000) return;
+  long minutes = (long) (now - (time_t) panel_map::g_since[hromada]) / 60;
+  if (minutes < 0) return;
+  if (minutes >= 1440) snprintf(buf, size, "%ld д %ld год", minutes / 1440, minutes % 1440 / 60);
+  else if (minutes >= 60) snprintf(buf, size, "%ld год %ld хв", minutes / 60, minutes % 60);
+  else snprintf(buf, size, "%ld хв", minutes);
+}
+
+inline void map_overlay_refresh() {
+  if (g_map.root == nullptr || g_map.img == nullptr) return;
+  map_render_into(g_map.img, g_map.dsc, g_map.buf, g_map.alloc_w, g_map.alloc_h, g_map.w, g_map.h, true, g_map.sel);
+  if (g_map.info == nullptr) return;
+  if (g_map.sel < 0) {
+    lv_obj_add_flag(g_map.info, LV_OBJ_FLAG_HIDDEN);
+    return;
+  }
+  const int hi = g_map.sel;
+  char dur[40];
+  map_duration(hi, dur, sizeof(dur));
+  lv_label_set_text(g_map.name, MAP_HROMADA[hi].name);
+  std::string sub = panel_map::oblast_name(MAP_HROMADA[hi].oblast);
+  sub += " · ";
+  sub += panel_map::level_text(panel_map::level_of(hi));
+  if (dur[0]) {
+    sub += " · ";
+    sub += dur;
+  }
+  lv_label_set_text(g_map.sub, sub.c_str());
+  lv_obj_clear_flag(g_map.info, LV_OBJ_FLAG_HIDDEN);
+  lv_obj_move_foreground(g_map.info);
+}
+
+inline void map_overlay_build() {
+  if (g_map.root != nullptr) return;
+  lv_obj_t *layer = lv_layer_top();
+  const int screen_w = lv_obj_get_width(lv_screen_active());
+  const int screen_h = lv_obj_get_height(lv_screen_active());
+  lv_obj_t *root = lv_obj_create(layer);
+  lv_obj_remove_style_all(root);
+  // explicit pixels: a percentage size is only resolved on the next layout,
+  // and the map needs its real size right now
+  lv_obj_set_size(root, screen_w, screen_h - 100);
+  lv_obj_set_pos(root, 0, 50);
+  lv_obj_set_style_bg_color(root, lv_color_hex(0x05080A), 0);
+  lv_obj_set_style_bg_opa(root, LV_OPA_COVER, 0);
+  lv_obj_set_style_radius(root, 0, 0);
+  lv_obj_set_style_pad_all(root, 0, 0);
+  lv_obj_clear_flag(root, LV_OBJ_FLAG_SCROLLABLE);
+  lv_obj_add_flag(root, LV_OBJ_FLAG_CLICKABLE);
+  lv_obj_add_event_cb(root, map_overlay_click, LV_EVENT_CLICKED, nullptr);
+  g_map.root = root;
+  g_map.w = screen_w;
+  g_map.h = screen_h - 100;
+
+  g_map.img = lv_image_create(root);
+  lv_obj_center(g_map.img);
+  lv_obj_remove_flag(g_map.img, LV_OBJ_FLAG_CLICKABLE);
+  lv_obj_set_size(g_map.img, g_map.w, g_map.h);
+
+  // legend: a row of "box + label" pairs along the bottom of the map
+  lv_obj_t *legend = lv_obj_create(root);
+  lv_obj_remove_style_all(legend);
+  lv_obj_set_size(legend, LV_SIZE_CONTENT, 26);
+  lv_obj_align(legend, LV_ALIGN_BOTTOM_MID, 0, -8);
+  lv_obj_set_style_bg_color(legend, lv_color_hex(0x000000), 0);
+  lv_obj_set_style_bg_opa(legend, LV_OPA_50, 0);
+  lv_obj_set_style_radius(legend, 6, 0);
+  lv_obj_set_style_pad_hor(legend, 12, 0);
+  lv_obj_set_style_pad_ver(legend, 3, 0);
+  lv_obj_set_layout(legend, LV_LAYOUT_FLEX);
+  lv_obj_set_flex_flow(legend, LV_FLEX_FLOW_ROW);
+  lv_obj_set_flex_align(legend, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
+  lv_obj_set_style_pad_column(legend, 16, 0);
+  const uint16_t colors[] = {panel_map::C_CLEAR, panel_map::C_YELLOW, panel_map::C_RED};
+  const char *titles[] = {"Спокій", "Загроза", "Тривога"};
+  for (int i = 0; i < 3; i++) {
+    lv_obj_t *box = lv_obj_create(legend);
+    lv_obj_remove_style_all(box);
+    lv_obj_set_size(box, 14, 14);
+    lv_obj_set_style_bg_color(box, map_color(colors[i]), 0);
+    lv_obj_set_style_bg_opa(box, LV_OPA_COVER, 0);
+    lv_obj_set_style_radius(box, 3, 0);
+    lv_obj_t *label = lv_label_create(legend);
+    lv_label_set_text(label, titles[i]);
+    if (g_small_font != nullptr) lv_obj_set_style_text_font(label, g_small_font, 0);
+    lv_obj_set_style_text_color(label, lv_color_hex(0xDDDDDD), 0);
+  }
+  g_map.legend = legend;
+
+  // tapped hromada: name, oblast, level and how long it has been active
+  lv_obj_t *info = lv_obj_create(root);
+  lv_obj_remove_style_all(info);
+  lv_obj_set_size(info, 420, 78);
+  lv_obj_align(info, LV_ALIGN_TOP_LEFT, 16, 16);
+  lv_obj_set_style_bg_color(info, lv_color_hex(0x101820), 0);
+  lv_obj_set_style_bg_opa(info, LV_OPA_90, 0);
+  lv_obj_set_style_radius(info, 10, 0);
+  lv_obj_set_style_border_width(info, 2, 0);
+  lv_obj_set_style_border_color(info, lv_color_hex(0x2A3B47), 0);
+  lv_obj_set_style_pad_all(info, 12, 0);
+  lv_obj_clear_flag(info, LV_OBJ_FLAG_SCROLLABLE);
+  g_map.name = lv_label_create(info);
+  if (g_text_font != nullptr) lv_obj_set_style_text_font(g_map.name, g_text_font, 0);
+  lv_obj_set_style_text_color(g_map.name, lv_color_hex(0xFFFFFF), 0);
+  lv_obj_align(g_map.name, LV_ALIGN_TOP_LEFT, 0, 0);
+  g_map.sub = lv_label_create(info);
+  if (g_small_font != nullptr) lv_obj_set_style_text_font(g_map.sub, g_small_font, 0);
+  lv_obj_set_style_text_color(g_map.sub, lv_color_hex(0xAAAAAA), 0);
+  lv_obj_align(g_map.sub, LV_ALIGN_BOTTOM_LEFT, 0, 0);
+  g_map.info = info;
+  lv_obj_add_flag(info, LV_OBJ_FLAG_HIDDEN);
+
+  // a close button in the top-right corner of the overlay
+  lv_obj_t *close = lv_button_create(root);
+  lv_obj_remove_style_all(close);
+  lv_obj_set_size(close, 46, 46);
+  lv_obj_align(close, LV_ALIGN_TOP_RIGHT, -16, 16);
+  lv_obj_set_style_bg_color(close, lv_color_hex(0x101820), 0);
+  lv_obj_set_style_bg_opa(close, LV_OPA_90, 0);
+  lv_obj_set_style_radius(close, 23, 0);
+  lv_obj_add_event_cb(close, map_overlay_close_click, LV_EVENT_CLICKED, nullptr);
+  lv_obj_t *x = lv_label_create(close);
+  lv_label_set_text(x, "\U000F0156");
+  if (g_icon_font != nullptr) lv_obj_set_style_text_font(x, g_icon_font, 0);
+  lv_obj_set_style_text_color(x, lv_color_hex(0xFFFFFF), 0);
+  lv_obj_center(x);
+
+  lv_obj_add_flag(g_map.root, LV_OBJ_FLAG_HIDDEN);
+}
+
+inline void map_overlay_open() {
+  map_overlay_build();
+  g_map.sel = -1;
+  map_overlay_refresh();
+  lv_obj_clear_flag(g_map.root, LV_OBJ_FLAG_HIDDEN);
+  lv_obj_move_foreground(g_map.root);
+  // ignore the rest of the tap that opened the overlay
+  g_clicks_blocked_until = esphome::millis() + 250;
+}
+
+// ------------------------------------------- weather, outages, info (airmon)
+
+// The Prospector's pages as cards. Data comes from panel_airmon.h; the cards
+// show what the Prospector shows: current weather and 3 days, the outage bar of
+// the day (and tomorrow when published), the device and data-age status.
+inline bool is_airmon_type(const std::string &t) { return t == "weather" || t == "outages" || t == "info"; }
+
+inline std::string airmon_title(const Card &c) {
+  if (!c.label.empty()) return c.label;
+  return c.type == "weather" ? "Погода" : c.type == "outages" ? "Відключення" : "Інфо";
+}
+
+inline const char *weather_glyph(const std::string &icon, bool is_day) {
+  if (icon == "clear") return find_icon(is_day ? "weather-sunny" : "weather-night");
+  if (icon == "partly") return find_icon("weather-partly-cloudy");
+  if (icon == "cloud") return find_icon("weather-cloudy");
+  if (icon == "fog") return find_icon("weather-fog");
+  if (icon == "rain") return find_icon("weather-rainy");
+  if (icon == "snow") return find_icon("weather-snowy");
+  if (icon == "storm") return find_icon("weather-lightning");
+  return find_icon("weather-cloudy");
+}
+
+inline std::string deg_text(float v) {
+  char b[16];
+  snprintf(b, sizeof(b), "%.0f°", (double) v);
+  return b;
+}
+
+// "щойно", "5 хв тому", "2 год тому"; "немає даних" before the first update.
+inline std::string age_text(bool valid, uint32_t fetched_ms) {
+  if (!valid) return "немає даних";
+  const uint32_t s = panel_airmon::age_s(fetched_ms);
+  char b[32];
+  if (s < 60) snprintf(b, sizeof(b), "%u с тому", (unsigned) s);
+  else if (s < 3600) snprintf(b, sizeof(b), "%u хв тому", (unsigned) (s / 60));
+  else snprintf(b, sizeof(b), "%u год тому", (unsigned) (s / 3600));
+  return b;
+}
+
+struct LineSpec {
+  const lv_font_t *font;
+  std::string text;
+  uint32_t color;
+};
+
+// Text lines in a column under `anchor` (the card title or the outage bar).
+inline void render_lines(int i, const std::vector<LineSpec> &lines, lv_obj_t *anchor) {
+  Widgets &w = g_widgets[i];
+  if (w.box == nullptr) {
+    w.box = lv_obj_create(w.card);
+    lv_obj_remove_style_all(w.box);
+    lv_obj_set_width(w.box, lv_pct(100));
+    lv_obj_set_height(w.box, LV_SIZE_CONTENT);
+    lv_obj_set_layout(w.box, LV_LAYOUT_FLEX);
+    lv_obj_set_flex_flow(w.box, LV_FLEX_FLOW_COLUMN);
+    lv_obj_remove_flag(w.box, LV_OBJ_FLAG_CLICKABLE);
+    lv_obj_remove_flag(w.box, LV_OBJ_FLAG_SCROLLABLE);
+  }
+  set_hidden(w.box, false);
+  // content sits at the top of the card (the title stays at the bottom, as on
+  // the other cards); under the outage bar when there is one
+  if (anchor == nullptr) lv_obj_align(w.box, LV_ALIGN_TOP_LEFT, 0, 0);
+  else lv_obj_align_to(w.box, anchor, LV_ALIGN_OUT_BOTTOM_LEFT, 0, 6);
+  while (w.lines.size() < lines.size()) {
+    lv_obj_t *l = lv_label_create(w.box);
+    lv_label_set_long_mode(l, LV_LABEL_LONG_CLIP);
+    lv_obj_set_width(l, lv_pct(100));
+    w.lines.push_back(l);
+  }
+  for (size_t k = 0; k < w.lines.size(); k++) {
+    lv_obj_t *l = w.lines[k];
+    if (k >= lines.size()) {
+      set_hidden(l, true);
+      continue;
+    }
+    set_hidden(l, false);
+    if (lines[k].font != nullptr) lv_obj_set_style_text_font(l, lines[k].font, 0);
+    lv_obj_set_style_text_color(l, lv_color_hex(lines[k].color), 0);
+    lv_label_set_text(l, lines[k].text.c_str());
+  }
+}
+
+// Outage bar of the card's content width x h; a tick at the current slot.
+inline void render_bar_image(int i, int bw, int bh, int now_slot) {
+  Widgets &w = g_widgets[i];
+  if (w.bar_img == nullptr) {
+    w.bar_img = lv_image_create(w.card);
+    lv_obj_remove_flag(w.bar_img, LV_OBJ_FLAG_CLICKABLE);
+    w.bar_dsc = new lv_image_dsc_t();
+  }
+  const size_t bytes = (size_t) bw * bh * 2;
+  if (w.bar_buf == nullptr || w.bar_alloc_w != bw || w.bar_alloc_h != bh) {
+    if (w.bar_buf != nullptr) panel_map::pfree(w.bar_buf);
+    w.bar_buf = static_cast<uint16_t *>(panel_map::pmalloc(bytes));
+    w.bar_alloc_w = bw;
+    w.bar_alloc_h = bh;
+    if (w.bar_buf == nullptr) {
+      ESP_LOGE("panel_cards", "no PSRAM for the outage bar");
+      set_hidden(w.bar_img, true);
+      return;
+    }
+  }
+  panel_airmon::render_bar(w.bar_buf, bw, bh, now_slot);
+  memset(w.bar_dsc, 0, sizeof(lv_image_dsc_t));
+  w.bar_dsc->header.magic = LV_IMAGE_HEADER_MAGIC;
+  w.bar_dsc->header.w = bw;
+  w.bar_dsc->header.h = bh;
+  w.bar_dsc->header.cf = LV_COLOR_FORMAT_RGB565;
+  w.bar_dsc->header.stride = bw * 2;
+  w.bar_dsc->data = reinterpret_cast<const uint8_t *>(w.bar_buf);
+  w.bar_dsc->data_size = bytes;
+  lv_image_set_src(w.bar_img, w.bar_dsc);
+  lv_obj_set_size(w.bar_img, bw, bh);
+  lv_obj_align(w.bar_img, LV_ALIGN_TOP_LEFT, 0, 0);
+  set_hidden(w.bar_img, false);
+}
+
+inline void render_airmon(int i) {
+  using namespace panel_airmon;
+  Widgets &w = g_widgets[i];
+  const Card &c = g_cards[i];
+  lv_label_set_text(w.label, airmon_title(c).c_str());
+  lv_label_set_text(w.value, "");
+  lv_label_set_text(w.icon, "");
+  set_hidden(w.bar_img, true);
+  set_hidden(w.box, true);
+  set_state(w.card, LV_STATE_CHECKED, false);
+  set_state(w.card, LV_STATE_DISABLED, false);
+  const uint32_t white = 0xFFFFFF, gray = 0xAAAAAA;
+  const lv_font_t *small = g_small_font != nullptr ? g_small_font : g_text_font;
+
+  if (!configured()) {
+    render_lines(i, {{g_text_font, "Не налаштовано", gray}}, nullptr);
+    return;
+  }
+
+  if (c.type == "weather") {
+    if (!g_weather.valid) {
+      render_lines(i, {{small, "Немає даних", gray}}, nullptr);
+      return;
+    }
+    const Weather &wx = g_weather;
+    const lv_font_t *big = g_clock_date_large != nullptr ? g_clock_date_large : g_text_font;
+    if (const char *glyph = weather_glyph(wx.icon, wx.is_day)) lv_label_set_text(w.icon, glyph);
+    std::vector<LineSpec> lines = {
+        {big, deg_text(wx.temp), white},
+        {small, wx.text + " · відчувається " + deg_text(wx.feels), gray},
+        {small, "Вологість " + std::to_string(wx.humidity) + "% · вітер " + format_number(wx.wind) + " м/с", gray},
+    };
+    if (c.size >= 3) {
+      for (int d = 0; d < wx.ndays; d++) {
+        const Day &day = wx.days[d];
+        std::string text = day.label + "  " + deg_text(day.tmin) + " / " + deg_text(day.tmax);
+        if (day.pop >= 0) text += "  " + std::to_string(day.pop) + "%";
+        lines.push_back({small, text, white});
+      }
+    }
+    render_lines(i, lines, nullptr);
+    return;
+  }
+
+  if (c.type == "outages") {
+    if (!g_outages.valid) {
+      render_lines(i, {{small, "Немає даних", gray}}, nullptr);
+      return;
+    }
+    const Outages &o = g_outages;
+    lv_obj_update_layout(w.card);
+    const int cw = lv_obj_get_content_width(w.card), ch = lv_obj_get_content_height(w.card);
+    int now_slot = -1;
+    struct tm t;
+    if (local_now(&t)) now_slot = (t.tm_hour * 60 + t.tm_min) / o.slot_minutes;
+    if (cw > 0) {
+      int bh = std::max(14, std::min(60, ch / 3));
+      render_bar_image(i, cw, bh, now_slot);
+    }
+    // what is happening now
+    std::string now_text = "Зараз: невідомо";
+    uint32_t now_color = gray;
+    if (now_slot >= 0 && now_slot < o.today_n) {
+      const uint8_t st = o.today[now_slot];
+      if (st == ST_OUTAGE) {
+        now_text = "Зараз світла немає";
+        now_color = 0xFF6B6B;
+      } else if (st == ST_POWER) {
+        now_text = "Зараз світло є";
+        now_color = 0x7CFC7C;
+      }
+    }
+    std::string next_text;
+    if (o.next_active) next_text = "Відключення до " + o.next_end;
+    else if (!o.next_start.empty()) next_text = "Наступне: " + o.next_start + "–" + o.next_end;
+    else next_text = "Найближчим часом не заплановано";
+    std::vector<LineSpec> lines = {
+        {g_text_font, now_text, now_color},
+        {small, next_text, gray},
+        {small, "Сьогодні без світла " + format_number(o.outage_hours) + " год", gray},
+    };
+    if (o.tomorrow_n > 0) lines.push_back({small, "Завтра: графік опубліковано", gray});
+    render_lines(i, lines, cw > 0 ? w.bar_img : nullptr);
+    return;
+  }
+
+  // info: the device and how old the data is
+  std::string wifi = g_has_rssi ? "Wi-Fi: " + std::to_string(g_rssi) + " dBm" : std::string("Wi-Fi: н/д");
+  std::vector<LineSpec> lines = {
+      {small, wifi, white},
+      {small, "Тривоги: " + age_text(panel_map::g_valid, panel_map::g_updated), gray},
+      {small, "Погода: " + age_text(g_weather.valid, g_weather.fetched_ms), gray},
+      {small, "Відключення: " + age_text(g_outages.valid, g_outages.fetched_ms), gray},
+  };
+  render_lines(i, lines, nullptr);
+}
+
 // ---------------------------------------------------------------- rendering
 
 inline void render_slot(int i) {
@@ -554,11 +1022,45 @@ inline void render_slot(int i) {
   }
   set_hidden(w.card, false);
   apply_size(i);
+  // the map wants the whole card; every other type keeps the card padding
+  lv_obj_set_style_pad_all(w.card, c.type == "map" ? 0 : 14, 0);
+  set_hidden(w.map_img, true);
+  set_hidden(w.box, true);
+  set_hidden(w.bar_img, true);
   lv_label_set_text(w.icon, icon_glyph(c));
   lv_label_set_text(w.label, c.label.empty() ? c.entity.c_str() : c.label.c_str());
 
   if (c.type != "chart") hide_chart(i);
   set_card_transparent(w.card, c.type == "clock");
+  if (c.type == "map") {
+    lv_label_set_text(w.icon, "");
+    lv_label_set_text(w.value, "");
+    lv_label_set_text(w.label, "");
+    if (w.map_img == nullptr) {
+      w.map_img = lv_image_create(w.card);
+      lv_obj_remove_flag(w.map_img, LV_OBJ_FLAG_CLICKABLE);
+      lv_obj_center(w.map_img);
+      w.map_dsc = new lv_image_dsc_t();
+    }
+    // a flex child's new size is only real after a layout pass
+    lv_obj_update_layout(w.card);
+    const int cw = lv_obj_get_width(w.card), ch = lv_obj_get_height(w.card);
+    if (cw > 0 && ch > 0) {
+      const bool big = map_wants_big(cw);
+      if (w.map_w != cw || w.map_h != ch || w.map_rev != panel_map::g_revision || w.map_blink != panel_map::g_blink) {
+        map_render_into(w.map_img, *w.map_dsc, w.map_buf, w.map_alloc_w, w.map_alloc_h, cw, ch, big, -1);
+        lv_obj_set_size(w.map_img, cw, ch);
+        w.map_w = cw;
+        w.map_h = ch;
+        w.map_rev = panel_map::g_revision;
+        w.map_blink = panel_map::g_blink;
+      }
+      set_hidden(w.map_img, false);
+    }
+    set_state(w.card, LV_STATE_CHECKED, false);
+    set_state(w.card, LV_STATE_DISABLED, false);
+    return;
+  }
   if (c.type == "clock") {
     set_state(w.card, LV_STATE_CHECKED, false);
     set_state(w.card, LV_STATE_DISABLED, false);
@@ -566,6 +1068,10 @@ inline void render_slot(int i) {
     return;
   }
   hide_clock(i);
+  if (is_airmon_type(c.type)) {
+    render_airmon(i);
+    return;
+  }
 
   if (c.type == "alarm") {
     // Big status text at the bottom, card title in the corner.
@@ -815,7 +1321,7 @@ inline void set_config(int slot, const std::string &raw) {
     if (c.page < 0 || c.page >= MAX_PAGES) c.page = 0;
     if (c.size < 1 || c.size > 5) c.size = 1;
     if (c.type != "toggle" && c.type != "sensor" && c.type != "action" && c.type != "subpage" && c.type != "alarm" &&
-        c.type != "chart" && c.type != "clock")
+        c.type != "chart" && c.type != "clock" && c.type != "map" && !is_airmon_type(c.type))
       c = Card{};
   }
   g_cards[slot - 1] = c;
@@ -827,7 +1333,7 @@ inline void set_config(int slot, const std::string &raw) {
     float v;
     if (parse_number(state_of(c.entity), &v)) h.add(v);
   }
-  if (c.valid() && c.type != "subpage" && c.type != "alarm" && c.type != "clock")
+  if (c.valid() && c.type != "subpage" && c.type != "alarm" && c.type != "clock" && !is_airmon_type(c.type))
     subscribe_entity(c.entity, c.type == "sensor" || c.type == "chart");
   render_page();
 }
@@ -897,6 +1403,22 @@ inline void set_alarm_entity(const std::string &raw) {
 
 // Call every second: closes chart buckets and redraws visible charts.
 inline void tick() {
+  panel_map::tick();
+  panel_airmon::tick();
+  // Map cards and the open overlay follow the feed and the home marker blink.
+  static uint32_t seen_rev = 0;
+  static bool seen_blink = false;
+  const bool blink_matters =
+      panel_map::g_home >= 0 && panel_map::level_of(panel_map::g_home) != panel_map::LEVEL_NONE;
+  const bool map_changed =
+      panel_map::g_revision != seen_rev || (blink_matters && panel_map::g_blink != seen_blink);
+  seen_rev = panel_map::g_revision;
+  seen_blink = panel_map::g_blink;
+  if (map_changed) {
+    for (int i = 0; i < SLOTS; i++)
+      if (g_cards[i].type == "map" && g_cards[i].page == g_page) render_slot(i);
+    if (g_map.root != nullptr && !lv_obj_has_flag(g_map.root, LV_OBJ_FLAG_HIDDEN)) map_overlay_refresh();
+  }
   // Clocks: redraw when the minute (or the sync state) changes.
   static int last_minute = -2;
   struct tm t;
@@ -905,6 +1427,15 @@ inline void tick() {
     last_minute = minute;
     for (int i = 0; i < SLOTS; i++)
       if (g_cards[i].type == "clock" && g_cards[i].page == g_page) render_slot(i);
+  }
+  // airmon cards: redraw on new data and once a minute (ages, outage marker)
+  static uint32_t seen_airmon = 0xFFFFFFFFu;
+  static int last_airmon_minute = -3;
+  if (panel_airmon::g_revision != seen_airmon || minute != last_airmon_minute) {
+    seen_airmon = panel_airmon::g_revision;
+    last_airmon_minute = minute;
+    for (int i = 0; i < SLOTS; i++)
+      if (is_airmon_type(g_cards[i].type) && g_cards[i].page == g_page) render_slot(i);
   }
   uint32_t now = esphome::millis();
   for (int i = 0; i < SLOTS; i++) {
@@ -963,7 +1494,11 @@ inline void on_click(int slot) {
     set_page(atoi(c.entity.c_str()));
     return;
   }
-  if (c.type == "sensor" || c.type == "alarm" || c.type == "clock") return;
+  if (c.type == "map") {
+    map_overlay_open();
+    return;
+  }
+  if (c.type == "sensor" || c.type == "alarm" || c.type == "clock" || is_airmon_type(c.type)) return;
 
   std::string domain = domain_of(c.entity);
   std::string service;
