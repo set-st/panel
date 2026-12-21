@@ -75,6 +75,7 @@ interval:
           if (!webhook_secret.empty()) {
             id(panel_webhook_secret).make_call().set_value(webhook_secret).perform();
           }
+          panel_ota::tick();  // POST /api/update handler + deferred reboot after OTA
           panel_cards::tick();  // chart history, feed polling, map redraw
 
           // Wake the screen when an air alarm starts or gets worse.

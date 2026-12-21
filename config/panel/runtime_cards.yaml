@@ -15,6 +15,7 @@ esphome:
     - config/panel/map_web.h
     - config/panel/panel_airmon.h
     - config/panel/panel_webhook.h
+    - config/panel/panel_ota.h
     - config/panel/panel_cards.h
 
 api:

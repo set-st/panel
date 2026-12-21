@@ -218,7 +218,20 @@ esphome run simulator.yaml              # simulator (needs SDL2)
 
 **A new panel:** flash `panel-s3.factory.bin` from a release (USB, [web.esphome.io](https://web.esphome.io)), connect to the **Controll Panel Fallback** Wi-Fi and enter your network (or use Improv in web.esphome.io), then add the device in Home Assistant — HA generates and provisions the API key. Enable *Allow the device to perform Home Assistant actions*.
 
-### Releases and updates over the internet
+#### OTA API (`POST /api/update`)
+
+After this firmware is flashed once (USB/cable or the GitHub-release update), further updates can be uploaded over the LAN with a single HTTP request:
+
+```bash
+curl -u "admin:<API_KEY_BASE64>" \
+  -H "Content-Type: application/octet-stream" \
+  --data-binary @panel-s3.ota.bin \
+  http://<panel-ip>/api/update
+```
+
+`<API_KEY_BASE64>` is the API encryption key as shown in Home Assistant (the same value used as the native ESPHome OTA password). The handler streams the raw binary body straight into the next OTA partition, checks the image, switches the boot partition, replies `{"ok":true,"message":"Firmware updated. Rebooting..."}` and reboots ~1.5 s later. `Content-Type` must be `application/octet-stream` (no multipart wrapper), and a `Content-Length` header is required. The endpoint is compiled only with a provisioned API key and speaks plain HTTP: use it only on a trusted LAN/VPN or behind a TLS reverse proxy, never expose the panel directly to the internet. Before this firmware is installed, use the USB cable, native ESPHome OTA (`esphome upload`) or the GitHub-release update entity in HA.
+
+## Releases and updates over the internet
 
 * **CI** (`.github/workflows/ci.yml`, every push to `main` and every PR): checks that the icon files are generated from `icons.txt`, that the web editor parses, validates `simulator.yaml` and builds `panel-s3.yaml`.
 * **Release** (`.github/workflows/release.yml`): push a tag
