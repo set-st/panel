@@ -49,6 +49,8 @@ struct Card {
 struct Page {
   std::string title, icon;
   bool nav = true;
+  bool rotate = true;
+  int seconds = 15;  // page display time in rotation mode
 };
 struct History {
   std::string entity;
@@ -99,11 +101,13 @@ struct History {
 
 inline Card g_cards[SLOTS];
 inline History g_history[SLOTS];
-inline std::vector<Page> g_pages = {{"Головна", "home", true}};
+inline std::vector<Page> g_pages = {{"Головна", "home", true, true, 15}};
 inline std::map<std::string, std::string> g_states;
 inline std::set<std::string> g_subscribed;
 inline std::vector<int> g_nav_stack;
 inline int g_page = 0;
+inline bool g_page_rotation_enabled = false;
+inline uint32_t g_page_shown_ms = 0;
 inline std::string g_header_entity;
 inline volatile uint32_t g_clicks_blocked_until = 0;
 inline volatile bool g_dirty = true;
@@ -127,10 +131,12 @@ inline float g_scr_brightness_pct = 80.0f;
 inline int g_scr_timeout_s = 60;
 inline float g_scr_dim_pct = 3.0f;
 inline bool g_scr_antiburn = false;
+inline bool g_scr_page_rotation = false;
 inline float g_pending_brightness_pct = NAN;
 inline int g_pending_timeout_s = -1;
 inline float g_pending_dim_pct = NAN;
 inline int g_pending_antiburn = -1;
+inline int g_pending_page_rotation = -1;
 
 // Status-bar data, pushed from the YAML interval (system_canvas.yaml).
 inline std::string g_time_str = "--:--";
@@ -191,7 +197,8 @@ inline void set_antiburn(bool on) {
   wake_ui();
 }
 
-inline void set_screen_settings(float brightness_pct, int timeout_s, float dim_pct, bool antiburn) {
+inline void set_screen_settings(float brightness_pct, int timeout_s, float dim_pct, bool antiburn,
+                                bool page_rotation) {
   panel_sync::Guard lock;
   bool changed = false;
   if (std::fabs(brightness_pct - g_scr_brightness_pct) >= 0.5f) {
@@ -208,6 +215,10 @@ inline void set_screen_settings(float brightness_pct, int timeout_s, float dim_p
   }
   if (antiburn != g_scr_antiburn) {
     g_scr_antiburn = antiburn;
+    changed = true;
+  }
+  if (page_rotation != g_scr_page_rotation) {
+    g_scr_page_rotation = page_rotation;
     changed = true;
   }
   if (changed) {
@@ -243,6 +254,13 @@ inline bool take_pending_antiburn(int &v) {
   if (g_pending_antiburn < 0) return false;
   v = g_pending_antiburn;
   g_pending_antiburn = -1;
+  return true;
+}
+inline bool take_pending_page_rotation(int &v) {
+  panel_sync::Guard lock;
+  if (g_pending_page_rotation < 0) return false;
+  v = g_pending_page_rotation;
+  g_pending_page_rotation = -1;
   return true;
 }
 
@@ -534,6 +552,7 @@ inline void set_page(int page, bool push = true) {
   if (page < 0 || page >= static_cast<int>(g_pages.size())) page = 0;
   if (push && page != g_page) g_nav_stack.push_back(g_page);
   g_page = page;
+  g_page_shown_ms = esphome::millis();
   g_scroll = 0;
   mark_full_locked();
   wake_ui();
@@ -604,15 +623,27 @@ inline void set_pages(const std::string &raw) {
     if (p.title.empty()) continue;
     if (f.size() > 1) p.icon = f[1];
     p.nav = f.size() < 3 || f[2] != "0";
+    p.rotate = f.size() < 4 || f[3] != "0";
+    p.seconds = f.size() > 4 ? atoi(f[4].c_str()) : 15;
+    if (p.seconds < 3 || p.seconds > 3600) p.seconds = 15;
     pages.push_back(p);
   }
-  if (pages.empty()) pages.push_back({"Головна", "home", true});
+  if (pages.empty()) pages.push_back({"Головна", "home", true, true, 15});
   g_pages = pages;
   g_nav_stack.clear();
   if (g_page >= static_cast<int>(g_pages.size())) g_page = 0;
+  g_page_shown_ms = esphome::millis();
   g_scroll = 0;
   mark_full_locked();
   wake_ui();
+}
+
+inline void set_page_rotation(bool enabled) {
+  panel_sync::Guard lock;
+  if (enabled != g_page_rotation_enabled) {
+    g_page_rotation_enabled = enabled;
+    g_page_shown_ms = esphome::millis();
+  }
 }
 inline void set_header_entity(const std::string &entity) {
   panel_sync::Guard lock;
@@ -1339,53 +1370,63 @@ inline void draw_settings_card(const Card &c, const CardRect &r) {
   const int plus_x = right - L.btn;
   const int value_x = plus_x - L.btn_gap - L.value_w;
   const int minus_x = value_x - L.btn_gap - L.btn;
-  const int pill_w = std::min(L.value_w + L.btn + L.btn_gap, compact ? 74 : 96);
-  const int pill_x = right - pill_w;
+  const int row3_gap = L.btn_gap;
+  const int row3_half = (w - 2 * L.pad - row3_gap) / 2;
+  const int row3_left_x = x + L.pad;
+  const int row3_right_x = x + L.pad + row3_half + row3_gap;
 
   for (int row = 0; row < 4; row++) {
     const int ry = y + L.row_y0 + row * L.row_h;
     if (row > 0) g_canvas.rect(x + L.pad, ry, w - 2 * L.pad, 1, theme::BRD2);
     const int cy = ry + (L.row_h - f.lineHeight) / 2;
-    const int label_right = (row == 3 ? pill_x : minus_x) - 6;
+    if (row == 3) {
+      // Last row: two side-by-side toggles — antiburn on the left, auto page
+      // rotation on the right.
+      const int by = ry + (L.row_h - L.btn) / 2;
+      auto toggle = [&](int bx, int bw, bool on, const char *full, const char *short_label) {
+        const uint16_t bg = on ? theme::CARD2 : theme::CARD;
+        const uint16_t border = on ? theme::ACC : theme::BORDER;
+        g_canvas.card(bx, by, bw, L.btn, 8, bg, border, 1);
+        std::string txt = std::string(full) + (on ? ": Увімк" : ": Вимк");
+        std::string short_txt = std::string(short_label) + (on ? ": Увімк" : ": Вимк");
+        if (text_width(f, txt) > bw - 12) txt = short_txt;
+        if (text_width(f, txt) > bw - 8) txt = ellipsize(f, txt, bw - 8);
+        g_canvas.text_top(bx + (bw - text_width(f, txt)) / 2, by + (L.btn - f.lineHeight) / 2, f,
+                          on ? theme::ACC : theme::DIM, txt);
+      };
+      toggle(row3_left_x, row3_half, g_scr_antiburn,
+             compact ? "Антивигорання" : "Захист від вигорання", "Антивигор.");
+      toggle(row3_right_x, row3_half, g_scr_page_rotation, "Автоперемикання", "Ротація");
+      continue;
+    }
+    const int label_right = minus_x - 6;
     const int label_w = label_right - (x + L.pad);
     const char *label;
     if (row == 0) label = "Яскравість";
     else if (row == 1) label = "Таймер сну";
-    else if (row == 2) label = "Межа затемн.";
-    else label = "Антивигорання";
+    else label = "Межа затемн.";
     if (!compact) {
       if (row == 1) label = "Таймер затемнення";
       else if (row == 2) label = "Межа затемнення";
-      else if (row == 3) label = "Захист від вигорання";
     }
     if (label_w > 0) g_canvas.text_top(x + L.pad, cy, f, theme::DIM, ellipsize(f, label, label_w));
 
-    if (row == 3) {
-      const int by = ry + (L.row_h - L.btn) / 2;
-      const uint16_t bg = g_scr_antiburn ? theme::CARD2 : theme::CARD;
-      const uint16_t border = g_scr_antiburn ? theme::ACC : theme::BORDER;
-      g_canvas.card(pill_x, by, pill_w, L.btn, 8, bg, border, 1);
-      const std::string v = g_scr_antiburn ? "Увімк" : "Вимк";
-      g_canvas.text_top(pill_x + (pill_w - text_width(f, v)) / 2, by + (L.btn - f.lineHeight) / 2, f,
-                        g_scr_antiburn ? theme::ACC : theme::DIM, v);
-    } else {
-      const int by = ry + (L.row_h - L.btn) / 2;
-      auto button = [&](int bx) {
-        g_canvas.card(bx, by, L.btn, L.btn, 8, theme::CARD2, theme::BORDER, 1);
-      };
-      button(minus_x);
-      button(plus_x);
-      const int mcx = minus_x + L.btn / 2, mcy = by + L.btn / 2;
-      g_canvas.rect(mcx - 6, mcy - 1, 12, 2, theme::FG);
-      const int pcx = plus_x + L.btn / 2;
-      g_canvas.rect(pcx - 6, mcy - 1, 12, 2, theme::FG);
-      g_canvas.rect(pcx - 1, mcy - 6, 2, 12, theme::FG);
-      std::string value;
-      if (row == 0) value = std::to_string(static_cast<int>(std::lround(g_scr_brightness_pct))) + "%";
-      else if (row == 1) value = format_timeout_value(g_scr_timeout_s);
-      else value = std::to_string(static_cast<int>(std::lround(g_scr_dim_pct))) + "%";
-      g_canvas.text_top(value_x + L.value_w, cy, f, theme::FG, value, 2);
-    }
+    const int by = ry + (L.row_h - L.btn) / 2;
+    auto button = [&](int bx) {
+      g_canvas.card(bx, by, L.btn, L.btn, 8, theme::CARD2, theme::BORDER, 1);
+    };
+    button(minus_x);
+    button(plus_x);
+    const int mcx = minus_x + L.btn / 2, mcy = by + L.btn / 2;
+    g_canvas.rect(mcx - 6, mcy - 1, 12, 2, theme::FG);
+    const int pcx = plus_x + L.btn / 2;
+    g_canvas.rect(pcx - 6, mcy - 1, 12, 2, theme::FG);
+    g_canvas.rect(pcx - 1, mcy - 6, 2, 12, theme::FG);
+    std::string value;
+    if (row == 0) value = std::to_string(static_cast<int>(std::lround(g_scr_brightness_pct))) + "%";
+    else if (row == 1) value = format_timeout_value(g_scr_timeout_s);
+    else value = std::to_string(static_cast<int>(std::lround(g_scr_dim_pct))) + "%";
+    g_canvas.text_top(value_x + L.value_w, cy, f, theme::FG, value, 2);
   }
 }
 
@@ -1924,13 +1965,21 @@ inline void handle_settings_tap(int slot, int lx, int ly, int w, int h) {
   const int plus_x = right - L.btn;
   const int value_x = plus_x - L.btn_gap - L.value_w;
   const int minus_x = value_x - L.btn_gap - L.btn;
-  const int pill_w = std::min(L.value_w + L.btn + L.btn_gap, (h < 260 || w < 360) ? 74 : 96);
-  const int pill_x = right - pill_w;
   bool plus = false;
   if (row == 3) {
-    if (lx < pill_x - 4 || lx > right + 4) return;
-    g_scr_antiburn = !g_scr_antiburn;
-    g_pending_antiburn = g_scr_antiburn ? 1 : 0;
+    const int gap = L.btn_gap;
+    const int half = (w - 2 * L.pad - gap) / 2;
+    const int left_x = L.pad;
+    const int right_x = L.pad + half + gap;
+    if (lx >= left_x - 4 && lx <= left_x + half + 4) {
+      g_scr_antiburn = !g_scr_antiburn;
+      g_pending_antiburn = g_scr_antiburn ? 1 : 0;
+    } else if (lx >= right_x - 4 && lx <= right_x + half + 4) {
+      g_scr_page_rotation = !g_scr_page_rotation;
+      g_pending_page_rotation = g_scr_page_rotation ? 1 : 0;
+    } else {
+      return;
+    }
   } else {
     if (lx >= minus_x - 2 && lx <= minus_x + L.btn + 2) plus = false;
     else if (lx >= plus_x - 2 && lx <= plus_x + L.btn + 2) plus = true;
@@ -2195,6 +2244,25 @@ inline void tick() {
     if (!g_boot_done && now >= 5000) {
       g_boot_done = true;
       mark_full_locked();
+    }
+    // Auto page rotation: only between pages that are included in rotation;
+    // pauses over overlays, on excluded pages, while the screen sleeps and
+    // until the boot screen is replaced by the first page.
+    const int page_count = static_cast<int>(g_pages.size());
+    const bool rotatable = g_page >= 0 && g_page < page_count && g_pages[g_page].rotate;
+    if (g_page_rotation_enabled && g_boot_done && g_overlay == OV_NONE && rotatable) {
+      const uint32_t interval_ms = static_cast<uint32_t>(g_pages[g_page].seconds) * 1000u;
+      if (now - g_page_shown_ms >= interval_ms) {
+        int next = -1;
+        for (int step = 1; step < page_count; step++) {
+          const int cand = (g_page + step) % page_count;
+          if (g_pages[cand].rotate) { next = cand; break; }
+        }
+        if (next >= 0 && next != g_page) open_root(next);
+        else g_page_shown_ms = now;
+      }
+    } else {
+      g_page_shown_ms = now;
     }
     if (g_dirty) wake_ui();
   }

@@ -59,6 +59,8 @@ number:
           id(idle_timeout_s) = (int) x;
           if (id(idle_counter) > id(idle_timeout_s)) id(idle_counter) = id(idle_timeout_s);
 
+
+
 interval:
   - interval: 1s
     then:
@@ -82,6 +84,7 @@ interval:
             id(panel_webhook_secret).make_call().set_value(webhook_secret).perform();
           }
           panel_ota::tick();  // POST /api/update handler + deferred reboot after OTA
+          panel_cards::set_page_rotation(id(switch_page_rotation).state && id(idle_counter) > 0);
           panel_cards::tick();  // chart history, feed polling, map redraw
 
           // Wake the screen when an air alarm starts or gets worse.
@@ -143,3 +146,14 @@ switch:
       - lambda: 'ESP_LOGI("battery", "Battery monitor on");'
     turn_off_action:
       - lambda: 'ESP_LOGI("battery", "Battery monitor off");'
+  - platform: template
+    name: "Page Rotation"
+    id: switch_page_rotation
+    icon: mdi:swap-horizontal
+    optimistic: true
+    restore_mode: RESTORE_DEFAULT_OFF
+    entity_category: "config"
+    turn_on_action:
+      - lambda: 'ESP_LOGI("page_rotation", "Page rotation on");'
+    turn_off_action:
+      - lambda: 'ESP_LOGI("page_rotation", "Page rotation off");'

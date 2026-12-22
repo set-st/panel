@@ -69,6 +69,8 @@ struct Page {
   std::string title;
   std::string icon;
   bool nav = true;
+  bool rotate = true;
+  int seconds = 15;  // page display time in rotation mode
 };
 
 // Lazily allocated widgets of the weather card (one slot only). Keeping these
@@ -208,11 +210,13 @@ inline const lv_font_t *g_small_font = nullptr;
 inline std::vector<const lv_font_t *> g_clock_fonts;
 inline const lv_font_t *g_clock_date_small = nullptr;
 inline const lv_font_t *g_clock_date_large = nullptr;
-inline std::vector<Page> g_pages = {{"Головна", "home", true}};
+inline std::vector<Page> g_pages = {{"Головна", "home", true, true, 15}};
 inline std::map<std::string, std::string> g_states;  // key: entity or entity|attribute
 inline std::set<std::string> g_subscribed;
 inline std::vector<int> g_nav_stack;  // previously visited pages, for "back"
 inline int g_page = 0;
+inline bool g_page_rotation_enabled = false;
+inline uint32_t g_page_shown_ms = 0;
 inline std::string g_header_entity;
 inline uint32_t g_clicks_blocked_until = 0;
 
@@ -2462,6 +2466,7 @@ inline void set_page(int page, bool push = true) {
   if (page < 0 || page >= (int) g_pages.size()) page = 0;
   if (push && page != g_page) g_nav_stack.push_back(g_page);
   g_page = page;
+  g_page_shown_ms = esphome::millis();
   render_page();
 }
 
@@ -2571,14 +2576,25 @@ inline void set_pages(const std::string &raw) {
     if (p.title.empty()) continue;
     if (f.size() > 1) p.icon = f[1];
     p.nav = f.size() < 3 || f[2] != "0";
+    p.rotate = f.size() < 4 || f[3] != "0";
+    p.seconds = f.size() > 4 ? atoi(f[4].c_str()) : 15;
+    if (p.seconds < 3 || p.seconds > 3600) p.seconds = 15;
     pages.push_back(p);
   }
-  if (pages.empty()) pages.push_back({"Головна", "home", true});
+  if (pages.empty()) pages.push_back({"Головна", "home", true, true, 15});
   g_pages = pages;
   g_nav_stack.clear();
   if (g_page >= (int) g_pages.size()) g_page = 0;
+  g_page_shown_ms = esphome::millis();
   rebuild_nav();
   render_page();
+}
+
+inline void set_page_rotation(bool enabled) {
+  if (enabled != g_page_rotation_enabled) {
+    g_page_rotation_enabled = enabled;
+    g_page_shown_ms = esphome::millis();
+  }
 }
 
 inline void set_header_entity(const std::string &entity) {
@@ -2677,6 +2693,28 @@ inline void tick() {
   if (al != last_alarm) {
     if (last_alarm >= 0 && al >= 0) panel_buzzer::on_alarm_change(last_alarm, al);
     last_alarm = al;
+  }
+  // Auto page rotation (legacy profile): skip excluded pages and pause while
+  // any detail overlay is open.
+  const bool overlay_open =
+      (g_map.root != nullptr && !lv_obj_has_flag(g_map.root, LV_OBJ_FLAG_HIDDEN)) ||
+      (g_outages_overlay.root != nullptr && !lv_obj_has_flag(g_outages_overlay.root, LV_OBJ_FLAG_HIDDEN)) ||
+      (g_weather_overlay.root != nullptr && !lv_obj_has_flag(g_weather_overlay.root, LV_OBJ_FLAG_HIDDEN));
+  const int page_count = static_cast<int>(g_pages.size());
+  const bool rotatable = g_page >= 0 && g_page < page_count && g_pages[g_page].rotate;
+  if (g_page_rotation_enabled && !overlay_open && rotatable) {
+    const uint32_t interval_ms = static_cast<uint32_t>(g_pages[g_page].seconds) * 1000u;
+    if (now - g_page_shown_ms >= interval_ms) {
+      int next = -1;
+      for (int step = 1; step < page_count; step++) {
+        const int cand = (g_page + step) % page_count;
+        if (g_pages[cand].rotate) { next = cand; break; }
+      }
+      if (next >= 0 && next != g_page) open_root(next);
+      else g_page_shown_ms = now;
+    }
+  } else {
+    g_page_shown_ms = esphome::millis();
   }
 }
 

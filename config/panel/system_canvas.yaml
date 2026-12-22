@@ -79,6 +79,8 @@ number:
             id(display_backlight).make_call().set_brightness(id(dim_brightness)).perform();
           }
 
+
+
 interval:
   - interval: 1s
     then:
@@ -103,6 +105,7 @@ interval:
             id(panel_webhook_secret).make_call().set_value(webhook_secret).perform();
           }
           panel_ota::tick();
+          panel_ui::set_page_rotation(id(switch_page_rotation).state && id(idle_counter) > 0);
           panel_ui::tick();
           if (panel_ui::take_sleep_request()) {
             id(idle_counter) = 0;
@@ -157,8 +160,14 @@ interval:
             if (pa) id(switch_antiburn).turn_on();
             else id(switch_antiburn).turn_off();
           }
+          int pr;
+          if (panel_ui::take_pending_page_rotation(pr)) {
+            if (pr) id(switch_page_rotation).turn_on();
+            else id(switch_page_rotation).turn_off();
+          }
           panel_ui::set_screen_settings(id(current_brightness) * 100.0f, id(idle_timeout_s),
-                                        id(dim_brightness) * 100.0f, id(switch_antiburn).state);
+                                        id(dim_brightness) * 100.0f, id(switch_antiburn).state,
+                                        id(switch_page_rotation).state);
 
   # Buzzer note/sweep playback (non-blocking tune player, ~15 ms sweep step).
   - interval: 20ms
@@ -178,3 +187,14 @@ switch:
       - lambda: 'ESP_LOGI("battery", "Battery monitor on");'
     turn_off_action:
       - lambda: 'ESP_LOGI("battery", "Battery monitor off");'
+  - platform: template
+    name: "Page Rotation"
+    id: switch_page_rotation
+    icon: mdi:swap-horizontal
+    optimistic: true
+    restore_mode: RESTORE_DEFAULT_OFF
+    entity_category: "config"
+    turn_on_action:
+      - lambda: 'ESP_LOGI("page_rotation", "Page rotation on");'
+    turn_off_action:
+      - lambda: 'ESP_LOGI("page_rotation", "Page rotation off");'

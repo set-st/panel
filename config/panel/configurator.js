@@ -135,6 +135,7 @@
   };
   const ANTIBURN_PATH = "/switch/Antiburn";
   const BATTERY_MONITOR_PATH = "/switch/Battery%20Monitor";
+  const PAGE_ROTATION_PATH = "/switch/Page%20Rotation";
   const RESTART_PATH = "/button/Restart";
   const WIFI_PATH = "/sensor/WiFi%20Signal";
   const BATTERY_PATH = "/sensor/Internal%20Battery%20Percentage";
@@ -214,20 +215,28 @@
     c ? [c.type, clean(c.entity), clean(c.label), c.icon || "", String(c.page), String(c.size || 1),
       ...(c.type === "chart" ? [String(c.period || 24)] : [])].join(";") : "";
 
+  const clampPageSeconds = (v) => Math.max(3, Math.min(3600, Math.round(Number(v) || 15)));
   function parsePages(raw) {
     const pages = String(raw || "")
       .split(";")
       .map((entry) => {
-        const [title = "", icon = "", nav = "1"] = entry.split("|");
-        return { title: title.trim(), icon, nav: nav !== "0" };
+        const [title = "", icon = "", nav = "1", rotate = "1", seconds = "15"] = entry.split("|");
+        const sec = Number.parseInt(seconds, 10);
+        return {
+          title: title.trim(), icon, nav: nav !== "0", rotate: rotate !== "0",
+          seconds: sec >= 3 && sec <= 3600 ? sec : 15,
+        };
       })
       .filter((p) => p.title)
       .slice(0, MAX_PAGES);
-    return pages.length ? pages : [{ title: "Головна", icon: "home", nav: true }];
+    return pages.length ? pages : [{ title: "Головна", icon: "home", nav: true, rotate: true, seconds: 15 }];
   }
 
   const serializePages = (pages) =>
-    pages.map((p) => [clean(p.title), p.icon || "", p.nav ? "1" : "0"].join("|")).join(";");
+    pages.map((p) => [
+      clean(p.title), p.icon || "", p.nav ? "1" : "0", p.rotate === false ? "0" : "1",
+      String(clampPageSeconds(p.seconds)),
+    ].join("|")).join(";");
 
   // -------------------------------------------------------------------- UI
 
@@ -816,7 +825,7 @@
     async function addPage() {
       if (state.pages.length >= MAX_PAGES) return;
       await run("Додавання сторінки", async () => {
-        await writePages([...state.pages, { title: `Сторінка ${state.pages.length + 1}`, icon: "", nav: true }]);
+        await writePages([...state.pages, { title: `Сторінка ${state.pages.length + 1}`, icon: "", nav: true, rotate: true, seconds: 15 }]);
         state.page = state.pages.length - 1;
         state.pagePropsOpen = true;
       });
@@ -865,9 +874,17 @@
       const title = el("input", { type: "text", maxlength: "24", value: p.title });
       const icon = iconPicker(p.icon, "Без іконки");
       const nav = el("input", { type: "checkbox", checked: p.nav });
+      const rotate = el("input", { type: "checkbox", checked: p.rotate !== false });
+      const seconds = el("input", { type: "number", min: "3", max: "3600", step: "1" });
+      seconds.value = String(clampPageSeconds(p.seconds));
+      seconds.disabled = !rotate.checked;
+      rotate.addEventListener("change", () => { seconds.disabled = !rotate.checked; });
       const save = () => run("Збереження сторінки", async () => {
         const pages = state.pages.map((x, i) => (i === k
-          ? { title: clean(title.value) || x.title, icon: icon.value, nav: nav.checked }
+          ? {
+            title: clean(title.value) || x.title, icon: icon.value, nav: nav.checked,
+            rotate: rotate.checked, seconds: clampPageSeconds(seconds.value),
+          }
           : x));
         await writePages(pages);
       });
@@ -882,6 +899,12 @@
           field("Назва сторінки", title),
           field("Іконка в меню", icon),
           el("label", { class: "sp-check sp-wide" }, [nav, el("span", { text: "Показувати в нижньому меню" })]),
+          el("label", { class: "sp-check sp-wide" }, [
+            rotate,
+            el("span", { text: "Брати участь в автоперемиканні сторінок" }),
+          ]),
+          field("Час показу сторінки, с", seconds,
+            "3–3600 с. У режимі автоперемикання сторінка показується стільки секунд, потім перемикається на наступну дозволену."),
           el("div", { class: "sp-actions sp-wide" }, [
             k > 0 ? el("button", { class: "sp-secondary sp-btn-sm", type: "button", text: "←", title: "Лівіше в меню", "aria-label": "Перемістити сторінку лівіше", disabled: k <= 1, onclick: () => movePage(k, -1) }) : null,
             k > 0 ? el("button", { class: "sp-secondary sp-btn-sm", type: "button", text: "→", title: "Правіше в меню", "aria-label": "Перемістити сторінку правіше", disabled: k >= state.pages.length - 1, onclick: () => movePage(k, 1) }) : null,
@@ -1799,8 +1822,8 @@
 
     async function screenTab() {
       const read = (path) => readValue(path).catch(() => null);
-      const [bright, idle, dim, antiburnOn, batteryMonitorOn] = await Promise.all(
-        [BRIGHTNESS_PATH, TIMEOUT_PATH, DIM_PATH, ANTIBURN_PATH, BATTERY_MONITOR_PATH].map(read));
+      const [bright, idle, dim, antiburnOn, batteryMonitorOn, pageRotationOn] = await Promise.all(
+        [BRIGHTNESS_PATH, TIMEOUT_PATH, DIM_PATH, ANTIBURN_PATH, BATTERY_MONITOR_PATH, PAGE_ROTATION_PATH].map(read));
       const brightness = el("input", { type: "number", min: "5", max: "100", step: "1" });
       const timeout = el("input", { type: "number", min: "10", max: "3600", step: "10" });
       const dimBright = el("input", { type: "number", min: "1", max: "50", step: "1" });
@@ -1820,6 +1843,14 @@
       batteryMonitor.addEventListener("change", () => run(
         batteryMonitor.checked ? "Увімкнення моніторингу батареї" : "Вимкнення моніторингу батареї",
         () => postAction(`${BATTERY_MONITOR_PATH}/${batteryMonitor.checked ? "turn_on" : "turn_off"}`),
+      ));
+      const pageRotation = el("input", {
+        type: "checkbox",
+        checked: pageRotationOn === true || pageRotationOn === "ON",
+      });
+      pageRotation.addEventListener("change", () => run(
+        pageRotation.checked ? "Увімкнення автоперемикання сторінок" : "Вимкнення автоперемикання сторінок",
+        () => postAction(`${PAGE_ROTATION_PATH}/${pageRotation.checked ? "turn_on" : "turn_off"}`),
       ));
 
       const header = el("input", { type: "text", placeholder: "sensor.outside_temperature", value: state.header });
@@ -1843,6 +1874,12 @@
           el("label", { class: "sp-check sp-wide" }, [
             antiburn,
             el("span", { text: "Захист від вигорання зараз (вмикається автоматично вночі на кілька хвилин; дотик або тривога вимикає)" }),
+          ]),
+        ]),
+        uiGroup("Автоперемикання сторінок", "Автоматично перемикає сторінки. Час показу та участь кожної сторінки задаються у «Властивостях сторінки» в редакторі; сторінки без участі пропускаються. Перемикання зупиняється на екрані сну та поки відкрита деталь картки.", [
+          el("label", { class: "sp-check sp-wide" }, [
+            pageRotation,
+            el("span", { text: "Автоматично перемикати сторінки (автоперемикання)" }),
           ]),
         ]),
         uiGroup("Шапка", "Датчик праворуч у верхньому рядку екрана.", [
@@ -2126,6 +2163,7 @@
             el("span", { class: "sp-tab-label", text: p.title }),
             i === 0 ? el("span", { class: "sp-tab-meta", text: "старт" }) : null,
             !p.nav ? el("span", { class: "sp-tab-meta", text: "приховано" }) : null,
+            p.rotate === false ? el("span", { class: "sp-tab-meta", text: "без ротації" }) : null,
           ]);
         }),
         el("button", {
