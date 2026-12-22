@@ -1463,6 +1463,20 @@ inline void draw_outage_period_column(int x, int y, int w, const char *title, co
   g_canvas.reset_clip();
 }
 
+inline int outage_day_lines(const uint8_t *slots, int n, int slot_minutes) {
+  using namespace panel_airmon;
+  (void) slot_minutes;
+  Period ps[MAX_SLOTS];
+  const int count = compute_periods(slots, n, ps, MAX_SLOTS);
+  int outages = 0, power = 0;
+  for (int k = 0; k < count; k++) {
+    if (ps[k].kind == ST_OUTAGE) outages++;
+    else if (ps[k].kind == ST_POWER) power++;
+  }
+  // Header + at least one line ("—") + the larger of the two columns.
+  return 1 + std::max(1, std::max(outages, power));
+}
+
 inline void draw_outages_overlay() {
   using namespace panel_airmon;
   const int oy = CONTENT_Y;
@@ -1520,25 +1534,59 @@ inline void draw_outages_overlay() {
       g_canvas.text_top(px, labels_y, font22, theme::DIM, label, k == 0 ? 0 : (k == 4 ? 2 : 1));
     }
     const int per_y = labels_y + 26 + 10;
-    const int per_h = (oy + CONTENT_H - 20) - per_y;
-    if (per_h >= 40) {
+    const int period_bottom = oy + CONTENT_H - 16;
+    const int line_h = font14.lineHeight;
+    const int gap_h = 4;
+    const bool has_tomorrow = o.tomorrow_n > 0;
+    const int today_lines = outage_day_lines(o.today, o.today_n, o.slot_minutes);
+    const int tomorrow_lines = has_tomorrow ? outage_day_lines(o.tomorrow, o.tomorrow_n, o.slot_minutes) : 0;
+    const int avail_h = period_bottom - per_y;
+    int total_lines = (avail_h - (has_tomorrow ? gap_h : 0)) / line_h;
+    if (total_lines >= 2) {
+      // Split the remaining height between today and tomorrow, favouring the
+      // day with more periods when both do not fit at full length. This keeps
+      // tomorrow's schedule visible even if today has many rows.
+      int alloc_today = today_lines;
+      int alloc_tomorrow = tomorrow_lines;
+      if (has_tomorrow && today_lines + tomorrow_lines > total_lines) {
+        const int base_today = std::min(today_lines, 2);
+        const int base_tomorrow = std::min(tomorrow_lines, 2);
+        if (base_today + base_tomorrow >= total_lines) {
+          alloc_today = std::max(1, total_lines / 2);
+          alloc_tomorrow = std::max(1, total_lines - alloc_today);
+        } else {
+          const int rem = total_lines - base_today - base_tomorrow;
+          const int need_today = today_lines - base_today;
+          const int need_tomorrow = tomorrow_lines - base_tomorrow;
+          const int total_need = need_today + need_tomorrow;
+          int extra_today = total_need > 0 ? (rem * need_today + total_need / 2) / total_need : 0;
+          extra_today = std::min(extra_today, need_today);
+          int extra_tomorrow = std::min(need_tomorrow, rem - extra_today);
+          extra_today = std::min(need_today, extra_today + (rem - extra_today - extra_tomorrow));
+          alloc_today = base_today + extra_today;
+          alloc_tomorrow = base_tomorrow + extra_tomorrow;
+        }
+      } else if (today_lines > total_lines) {
+        alloc_today = total_lines;
+      }
+      const int today_bottom = per_y + alloc_today * line_h;
       const int col_w = (left_w - 16) / 2;
-      draw_outage_period_column(20, per_y, col_w, "Сьогодні · відключення", o.today, o.today_n, o.slot_minutes,
-                                ST_OUTAGE, theme::ERR, oy + CONTENT_H - 16);
+      draw_outage_period_column(20, per_y, col_w, "Сьогодні · відключення", o.today, o.today_n,
+                                o.slot_minutes, ST_OUTAGE, theme::ERR, today_bottom);
       draw_outage_period_column(20 + col_w + 16, per_y, col_w, "Сьогодні · світло", o.today, o.today_n,
-                                o.slot_minutes, ST_POWER, theme::OK, oy + CONTENT_H - 16);
-      if (o.tomorrow_n > 0) {
-        // continue below in the same columns when there is room
-        const int ty = per_y + 10 * font14.lineHeight;
-        if (ty + font14.lineHeight < oy + CONTENT_H - 16) {
+                                o.slot_minutes, ST_POWER, theme::OK, today_bottom);
+      if (has_tomorrow) {
+        const int ty = today_bottom + gap_h;
+        const int tomorrow_bottom = std::min(period_bottom, ty + alloc_tomorrow * line_h);
+        if (ty + line_h <= period_bottom) {
           draw_outage_period_column(20, ty, col_w, "Завтра · відключення", o.tomorrow, o.tomorrow_n,
-                                    o.slot_minutes, ST_OUTAGE, theme::ERR, oy + CONTENT_H - 16);
+                                    o.slot_minutes, ST_OUTAGE, theme::ERR, tomorrow_bottom);
           draw_outage_period_column(20 + col_w + 16, ty, col_w, "Завтра · світло", o.tomorrow, o.tomorrow_n,
-                                    o.slot_minutes, ST_POWER, theme::OK, oy + CONTENT_H - 16);
+                                    o.slot_minutes, ST_POWER, theme::OK, tomorrow_bottom);
         }
       } else {
-        const int ty = per_y + 10 * font14.lineHeight;
-        if (ty + font14.lineHeight < oy + CONTENT_H - 16)
+        const int ty = today_bottom + gap_h;
+        if (ty + line_h <= period_bottom)
           g_canvas.text_top(20 + col_w + 16, ty, font14, theme::OK, "Завтра · графік не опубліковано");
       }
     }
@@ -1818,6 +1866,7 @@ inline void add_dirty_rect(std::vector<DrawRect> &rects, int x, int y, int w, in
 }
 
 inline void redraw_slot_locked(int slot, std::vector<DrawRect> &rects) {
+  if (g_overlay != OV_NONE) return;  // overlays own the whole content area
   const Card &c = g_cards[slot];
   if (!c.valid() || c.page != g_page) return;
   int total_h = 0, gy = 0, gh = 0;
@@ -1918,10 +1967,19 @@ inline bool render_frame_locked(const Dirty &d, std::vector<DrawRect> &rects, bo
     if (g_antiburn) draw_snow();
     add_dirty_rect(rects, 0, CONTENT_Y, W, CONTENT_H);
   } else if (d.slots != 0) {
-    for (int i = 0; i < SLOTS; i++) {
-      if (d.slots & (1u << i)) redraw_slot_locked(i, rects);
+    if (g_overlay != OV_NONE) {
+      // Stale slot-dirty flags must not paint cards over a detail overlay.
+      if (g_overlay == OV_MAP) draw_map_overlay();
+      else if (g_overlay == OV_OUTAGES) draw_outages_overlay();
+      else if (g_overlay == OV_WEATHER) draw_weather_overlay();
+      if (g_antiburn) draw_snow();
+      add_dirty_rect(rects, 0, CONTENT_Y, W, CONTENT_H);
+    } else {
+      for (int i = 0; i < SLOTS; i++) {
+        if (d.slots & (1u << i)) redraw_slot_locked(i, rects);
+      }
+      if (d.marker) redraw_marker_locked(rects);
     }
-    if (d.marker) redraw_marker_locked(rects);
   } else if (d.marker) {
     redraw_marker_locked(rects);
   }
@@ -2201,9 +2259,14 @@ inline void tick() {
     const bool blink_matters =
         panel_map::g_home >= 0 && panel_map::level_of(panel_map::g_home) != panel_map::LEVEL_NONE;
     if (panel_map::g_revision != seen_map) {
-      for (int i = 0; i < SLOTS; i++)
-        if (g_cards[i].type == "map") mark_slot_locked(i);
-      if (g_overlay == OV_MAP) mark_content_locked();
+      if (g_overlay == OV_MAP) {
+        mark_content_locked();
+      } else if (g_overlay == OV_NONE) {
+        for (int i = 0; i < SLOTS; i++)
+          if (g_cards[i].type == "map") mark_slot_locked(i);
+      }
+      // While an outage/weather detail overlay is open, a changed map feed
+      // must not paint the map card over it.
     } else if (map_visible && blink_matters && panel_map::g_blink != seen_blink) {
       if (g_overlay == OV_MAP) {
         mark_marker_locked();
@@ -2215,11 +2278,16 @@ inline void tick() {
     seen_map = panel_map::g_revision;
     seen_blink = panel_map::g_blink;
     if (panel_airmon::g_revision != seen_airmon) {
-      for (int i = 0; i < SLOTS; i++) {
-        const std::string &ty = g_cards[i].type;
-        if (ty == "weather" || ty == "outages" || ty == "info") mark_slot_locked(i);
+      if (g_overlay == OV_WEATHER || g_overlay == OV_OUTAGES) {
+        mark_content_locked();
+      } else if (g_overlay == OV_NONE) {
+        for (int i = 0; i < SLOTS; i++) {
+          const std::string &ty = g_cards[i].type;
+          if (ty == "weather" || ty == "outages" || ty == "info") mark_slot_locked(i);
+        }
       }
-      if (g_overlay == OV_WEATHER || g_overlay == OV_OUTAGES) mark_content_locked();
+      // While the map detail overlay is open, airmon card updates must not
+      // paint the weather/outages/info cards over it.
     }
     seen_airmon = panel_airmon::g_revision;
     if (minute != last_minute) {
