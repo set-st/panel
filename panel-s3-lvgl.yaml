@@ -181,6 +181,7 @@ sensor:
     unit_of_measurement: "%"
     accuracy_decimals: 0
     lambda: |-
+      if (!id(switch_battery_monitor).state) return {};
       float volt = id(wave_adc).state;
       if (std::isnan(volt)) return {};
       // Calibrate: max_v = wave_adc reading at 100%, min_v = voltage at shutdown.
@@ -193,6 +194,17 @@ sensor:
     update_interval: 60s
 
 switch:
+  - platform: template
+    name: "Battery Monitor"
+    id: switch_battery_monitor
+    icon: mdi:battery-check
+    optimistic: true
+    restore_mode: RESTORE_DEFAULT_ON
+    entity_category: "config"
+    turn_on_action:
+      - lambda: 'ESP_LOGI("battery", "Battery monitor on");'
+    turn_off_action:
+      - lambda: 'ESP_LOGI("battery", "Battery monitor off");'
   - platform: template
     name: Antiburn
     id: switch_antiburn

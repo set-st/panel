@@ -134,6 +134,7 @@
     "UA-71": "Черкаська", "UA-74": "Чернігівська", "UA-77": "Чернівецька",
   };
   const ANTIBURN_PATH = "/switch/Antiburn";
+  const BATTERY_MONITOR_PATH = "/switch/Battery%20Monitor";
   const RESTART_PATH = "/button/Restart";
   const WIFI_PATH = "/sensor/WiFi%20Signal";
   const BATTERY_PATH = "/sensor/Internal%20Battery%20Percentage";
@@ -1798,8 +1799,8 @@
 
     async function screenTab() {
       const read = (path) => readValue(path).catch(() => null);
-      const [bright, idle, dim, antiburnOn] = await Promise.all(
-        [BRIGHTNESS_PATH, TIMEOUT_PATH, DIM_PATH, ANTIBURN_PATH].map(read));
+      const [bright, idle, dim, antiburnOn, batteryMonitorOn] = await Promise.all(
+        [BRIGHTNESS_PATH, TIMEOUT_PATH, DIM_PATH, ANTIBURN_PATH, BATTERY_MONITOR_PATH].map(read));
       const brightness = el("input", { type: "number", min: "5", max: "100", step: "1" });
       const timeout = el("input", { type: "number", min: "10", max: "3600", step: "10" });
       const dimBright = el("input", { type: "number", min: "1", max: "50", step: "1" });
@@ -1811,6 +1812,14 @@
       antiburn.addEventListener("change", () => run(
         antiburn.checked ? "Запуск захисту від вигорання" : "Зупинка захисту від вигорання",
         () => postAction(`${ANTIBURN_PATH}/${antiburn.checked ? "turn_on" : "turn_off"}`),
+      ));
+      const batteryMonitor = el("input", {
+        type: "checkbox",
+        checked: batteryMonitorOn === true || batteryMonitorOn === "ON",
+      });
+      batteryMonitor.addEventListener("change", () => run(
+        batteryMonitor.checked ? "Увімкнення моніторингу батареї" : "Вимкнення моніторингу батареї",
+        () => postAction(`${BATTERY_MONITOR_PATH}/${batteryMonitor.checked ? "turn_on" : "turn_off"}`),
       ));
 
       const header = el("input", { type: "text", placeholder: "sensor.outside_temperature", value: state.header });
@@ -1838,6 +1847,10 @@
         ]),
         uiGroup("Шапка", "Датчик праворуч у верхньому рядку екрана.", [
           field("Датчик у шапці", headerSearch.element, "Значення показується праворуч у верхньому рядку"),
+          el("label", { class: "sp-check sp-wide" }, [
+            batteryMonitor,
+            el("span", { text: "Моніторинг вбудованої батареї (іконка заряду в шапці; вимкніть, якщо батареї немає)" }),
+          ]),
         ]),
         el("div", { class: "sp-actions sp-tab-actions" }, [
           el("button", { class: "sp-primary", type: "button", text: "Зберегти екран", onclick: save }),

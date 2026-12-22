@@ -94,8 +94,8 @@ interval:
           panel_buzzer::web_poll();
           static bool buzzer_cfg_applied = false;
           if (!buzzer_cfg_applied) {
-            panel_buzzer::apply_config(id(panel_buzzer_config).state);
-            buzzer_cfg_applied = true;
+            std::string bz = id(panel_buzzer_config).state;
+            if (!bz.empty() && panel_buzzer::apply_config(bz)) buzzer_cfg_applied = true;
           }
           panel_airmon::set_rssi(id(wifi_rssi).state, id(wifi_rssi).has_state());
           auto webhook_secret = panel_webhook::tick(id(http_map), id(panel_webhook_secret).state);
@@ -128,10 +128,11 @@ interval:
           } else {
             panel_ui::set_wifi(0.0f, false);
           }
-          if (id(internal_bat_pct).has_state() && !std::isnan(id(internal_bat_pct).state)) {
+          if (id(switch_battery_monitor).state && id(internal_bat_pct).has_state() &&
+              !std::isnan(id(internal_bat_pct).state)) {
             panel_ui::set_battery(id(internal_bat_pct).state);
           } else {
-            panel_ui::set_battery(NAN);
+            panel_ui::set_battery(NAN);  // hide battery icon when monitoring is off
           }
   # Create the canvas UI task as soon as possible (idempotent); rendering and
   # framebuffer flushing then run on core 0, while this loop stays on core 1.

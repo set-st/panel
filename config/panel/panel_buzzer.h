@@ -159,10 +159,16 @@ inline void begin_pin_locked(int pin) {
   }
   ledc_set_duty(LEDC_LOW_SPEED_MODE, LEDC_CHANNEL_0, 0);
   ledc_update_duty(LEDC_LOW_SPEED_MODE, LEDC_CHANNEL_0);
+  ESP_LOGI(TAG, "attached LEDC on GPIO%d", g_pin);
 }
 
 inline void play_locked(const Tune &t, int volume_pct) {
-  if (g_pin < 0 || volume_pct <= 0 || t.notes == nullptr || t.n == 0) return;
+  if (g_pin < 0 || volume_pct <= 0 || t.notes == nullptr || t.n == 0) {
+    ESP_LOGW(TAG, "play ignored: pin=%d volume=%d%s", g_pin, volume_pct,
+             g_pin < 0 ? " (pin not configured/off)" : "");
+    return;
+  }
+  ESP_LOGI(TAG, "play tune notes=%u volume=%d%% pin=%d", (unsigned) t.n, volume_pct, g_pin);
   g_tune = t;
   g_idx = 0;
   // Perceived loudness: square the volume; 100 % = 50 % duty (512/1023).
@@ -218,6 +224,20 @@ inline void silence_locked() { g_playing = false; }
 inline void tick_locked() { g_playing = false; }
 #endif
 
+inline std::string status_json() {
+#ifdef USE_ESP32
+  Lock lock;
+  char buf[160];
+  snprintf(buf, sizeof(buf),
+           "{\"ok\":true,\"pin_cfg\":%d,\"pin_attached\":%d,\"volume\":%d,\"playing\":%s,\"alarm_tune\":%d,\"clear_tune\":%d,\"quiet\":%s}",
+           g_cfg.pin, g_pin, g_cfg.volume, g_playing ? "true" : "false", g_cfg.alarm_tune, g_cfg.clear_tune,
+           g_cfg.quiet ? "true" : "false");
+  return buf;
+#else
+  return "{\"ok\":true,\"pin_cfg\":-1,\"pin_attached\":-1,\"playing\":false}";
+#endif
+}
+
 inline bool quiet_now() {
   if (!g_cfg.quiet) return false;
   const time_t now = ::time(nullptr);
@@ -228,20 +248,24 @@ inline bool quiet_now() {
   return a <= b ? (h >= a && h < b) : (h >= a || h < b);
 }
 
-inline void apply_config(const std::string &raw) {
+inline bool apply_config(const std::string &raw) {
+  if (raw.empty()) return false;
   JsonDocument doc;
   DeserializationError err = deserializeJson(doc, raw);
   if (err) {
     ESP_LOGW(TAG, "invalid config JSON: %s", err.c_str());
-    return;
+    return false;
   }
   Lock lock;
   if (doc["pin"].is<int>()) {
     int p = doc["pin"].as<int>();
-    if (pin_allowed(p) && p != g_cfg.pin) {
+    if (pin_allowed(p)) {
       g_cfg.pin = p;
+      // g_pin starts as -2; begin_pin_locked() attaches on the first call
+      // even when the configured pin equals the default (6). Comparing with
+      // g_cfg.pin here skipped the initial LEDC/GPIO setup.
       begin_pin_locked(p);
-    } else if (!pin_allowed(p)) {
+    } else {
       ESP_LOGW(TAG, "pin %d is not allowed (free header pin is GPIO6; -1 = off)", p);
     }
   }
@@ -257,6 +281,7 @@ inline void apply_config(const std::string &raw) {
   ESP_LOGI(TAG, "config: pin %d, volume %d%%, alarm %d, clear %d, yellow %s, quiet %s %02d-%02d",
            g_cfg.pin, g_cfg.volume, g_cfg.alarm_tune, g_cfg.clear_tune,
            g_cfg.buzz_yellow ? "on" : "off", g_cfg.quiet ? "on" : "off", g_cfg.quiet_from, g_cfg.quiet_to);
+  return true;
 }
 
 inline void play_alarm(int tune = -1) {
@@ -303,6 +328,11 @@ class Handler : public AsyncWebHandler {
     std::string what = request->hasArg("play") ? request->arg("play") : "alarm";
     int tune = -1;
     if (request->hasArg("tune")) tune = atoi(request->arg("tune").c_str());
+    if (request->hasArg("status") || what == "status") {
+      std::string st = status_json();
+      request->send(200, "application/json", st.c_str());
+      return;
+    }
     if (what == "stop") stop();
     else if (what == "clear") play_clear(tune);
     else if (what == "threat") play_threat();

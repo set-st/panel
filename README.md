@@ -129,6 +129,7 @@ Storage (all `text` entities, category *config*, hidden in HA by default):
 * `Panel Airmon Webhook` — `{"enabled":true,"url":""}`; empty `url` uses the panel's LAN IP
 * `Panel Airmon Webhook Secret` — internal entity (not exposed in HA/editor) holding the HMAC secret returned by airmon
 * `Panel Airmon No-IP` — `{"enabled":false,"host":"","user":"","pass":"","interval":5}`
+* `Battery Monitor` switch — toggles internal battery monitoring; off hides the battery icon in the header and skips publishing `Internal Battery Percentage` (useful when no battery is connected). Default ON, restored across reboots.
 * `Panel Buzzer` — buzzer settings as JSON: `{"pin":6,"volume":60,"alarm_tune":0,"clear_tune":0,"buzz_yellow":false,"quiet":false,"quiet_from":23,"quiet_to":7}`. `pin` is `-1` (off) or `6` (the free header GP6/GND/3V3); alarm tunes 0=siren/1=three beeps/2=bell, clear tunes 0=C-E-G-C/1=two tones/2=short beep. Connect a passive piezo between GP6 and GND (an active buzzer also works but only produces one tone; use 3V3 for an active module).
 * `Panel HA URL` / `Panel HA Token` — Home Assistant address and long-lived token, stored in the panel's flash (restored on boot; the editor also caches them in localStorage). The panel web admin has no password, so keep it on a trusted LAN only.
 
