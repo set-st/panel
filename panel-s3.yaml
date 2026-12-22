@@ -195,17 +195,6 @@ sensor:
 
 switch:
   - platform: template
-    name: "Battery Monitor"
-    id: switch_battery_monitor
-    icon: mdi:battery-check
-    optimistic: true
-    restore_mode: RESTORE_DEFAULT_ON
-    entity_category: "config"
-    turn_on_action:
-      - lambda: 'ESP_LOGI("battery", "Battery monitor on");'
-    turn_off_action:
-      - lambda: 'ESP_LOGI("battery", "Battery monitor off");'
-  - platform: template
     name: Antiburn
     id: switch_antiburn
     icon: mdi:television-shimmer
