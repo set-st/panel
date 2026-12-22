@@ -58,14 +58,25 @@ inline bool is_octet_stream(AsyncWebServerRequest *request) {
 }
 
 inline bool auth_ok(AsyncWebServerRequest *request) {
-#if defined(USE_API_NOISE) && defined(USE_OTA_ENCRYPTION_PROVISIONED)
+#if defined(USE_API_NOISE) && (defined(USE_OTA_ENCRYPTION_PROVISIONED) || defined(USE_OTA_ENCRYPTION) || defined(USE_API_NOISE_PSK_FROM_YAML))
   auto h = request->get_header("Authorization");
   if (!h.has_value()) return false;
   const std::string v = *h;
   if (v.size() < 7 || v.compare(0, 6, "Basic ") != 0) return false;
   const std::string got = v.substr(6);
   esphome::noise::psk_t psk;
-  if (!esphome::api::load_saved_noise_psk(psk)) return false;
+  bool have_key = false;
+#ifdef USE_OTA_ENCRYPTION_PROVISIONED
+  have_key = esphome::api::load_saved_noise_psk(psk);
+#endif
+  if (!have_key && esphome::api::global_api_server != nullptr) {
+    auto &ctx = esphome::api::global_api_server->get_noise_ctx();
+    if (ctx.has_psk()) {
+      ctx.load_psk(psk);
+      have_key = !esphome::noise::NoiseContext::is_all_zeros(psk);
+    }
+  }
+  if (!have_key) return false;
   const std::string pass = esphome::base64_encode(psk.data(), psk.size());
   const std::string creds = "admin:" + pass;
   std::vector<uint8_t> raw(creds.begin(), creds.end());

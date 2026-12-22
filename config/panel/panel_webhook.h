@@ -438,6 +438,7 @@ inline void register_webhook(esphome::http_request::HttpRequestComponent *http) 
   if (base.empty() || callback.empty()) {
     g_registered = false;
     g_last_http = 0;
+    g_last_attempt = 0;  // retry on the next tick once Wi-Fi gets an IP / airmon URL is set
     g_last_error = base.empty() ? "немає адреси airmon" : "немає IP панелі";
     return;
   }

@@ -1,4 +1,5 @@
 #pragma once
+#include "panel_lock.h"
 // Ukraine air-raid map by hromada for the panel.
 //
 // * Feed: map.megainet.art/api/alerts.php (same source as the Prospector
@@ -35,7 +36,10 @@
 #include "esphome/core/log.h"
 
 #ifdef USE_ESP32
+#include "esphome/core/application.h"
 #include "esp_heap_caps.h"
+#include "freertos/FreeRTOS.h"
+#include "freertos/task.h"
 #endif
 
 #include "map_big.h"
@@ -50,15 +54,19 @@ constexpr uint8_t LEVEL_NONE = 0;
 constexpr uint8_t LEVEL_YELLOW = 1;
 constexpr uint8_t LEVEL_RED = 2;
 
-// RGB565 palette
-constexpr uint16_t C_BG = 0x0882;        // page background (11,17,20)
-constexpr uint16_t C_CLEAR = 0x04A0;     // (0,150,0)
-constexpr uint16_t C_YELLOW = 0xFE40;    // (255,200,0)
-constexpr uint16_t C_RED = 0xE000;       // (230,0,0)
-constexpr uint16_t C_NODATA = 0x4A49;    // (75,75,75) Crimea, Sevastopol
-constexpr uint16_t C_OBLAST = 0x18C3;    // (25,25,25)
+// RGB565 palette, same as the Prospector display (AlertsDisplay.h): black
+// background, green/yellow/red levels, dark raion borders shaded per level,
+// black/blue-grey oblast borders, grey Crimea/Sevastopol and blue home marker.
+constexpr uint16_t C_BG = 0x0000;
+constexpr uint16_t C_CLEAR = 0x04A0;
+constexpr uint16_t C_YELLOW = 0xFE40;
+constexpr uint16_t C_RED = 0xE800;
+constexpr uint16_t C_NODATA = 0x4A49;
+constexpr uint16_t C_OBLAST = 0x18E3;
 constexpr uint16_t C_SELECTED = 0xFFFF;
 constexpr uint16_t C_DEFAULT_HOME = 0x32D3;
+constexpr uint16_t C_RAION_LINE[3] = {0x0320, 0xB4A0, 0x9800};
+constexpr uint16_t C_NODATA_LINE = 0x31A6;
 
 struct Config {
   std::string url = "https://map.megainet.art/api/alerts.php";
@@ -70,6 +78,7 @@ struct Config {
   std::string home_name = "Феодосіївська";
   uint16_t home_color = C_DEFAULT_HOME;
   bool marker = true;
+  bool show_hromadas = false;  // false = Prospector default: raion-level colours
 };
 
 inline Config &config() {
@@ -153,22 +162,45 @@ inline uint8_t level_of(int hromada) {
   return g_level[hromada];
 }
 
-// <0 == -1 inside the int, the raster packs hromada + 1 so 0 can mean "sea"
-inline uint16_t color_of(uint16_t v, bool big, int sel) {
+// <0 == -1 inside the int, the raster packs hromada + 1 so 0 can mean "sea".
+// By default (like the Prospector map page) the whole raion is coloured by its
+// strongest hromada level; raion borders are darker versions of that level,
+// oblast borders blue-grey, Crimea/Sevastopol grey.
+inline uint16_t color_of(uint16_t v, bool big, int sel, const uint8_t *raion_levels, bool show_hromadas) {
   if (v == 0) return C_BG;
   int hi = (v & 0x0FFF) - 1;
   if (hi < 0 || hi >= MAP_HROMADAS) return C_BG;
-  uint16_t c = is_nodata(MAP_HROMADA[hi].oblast) ? C_NODATA : level_color(level_of(hi));
-  if (v & 0x8000) {
-    c = C_OBLAST;
-  } else if (v & 0x4000) {
-    c = shade(c, 179);
-  } else if ((v & 0x2000) && big) {
-    c = shade(c, 209);
+  const int ob = MAP_HROMADA[hi].oblast;
+  const bool nodata = is_nodata(ob);
+  const int raion = MAP_HROMADA[hi].raion;
+  const uint8_t level = show_hromadas ? level_of(hi)
+                                      : (raion >= 0 && raion < MAP_RAION_ROWS ? raion_levels[raion] : LEVEL_NONE);
+  uint16_t c;
+  if (v & 0x8000) c = C_OBLAST;
+  else if (v & 0x4000) c = nodata ? C_NODATA_LINE : C_RAION_LINE[level];
+  else c = nodata ? C_NODATA : level_color(level);
+  if (hi == g_home && !(v & 0x8000)) {
+    const uint8_t home_lv = level_of(hi);
+    c = (g_blink && home_lv != LEVEL_NONE) ? level_color(home_lv) : config().home_color;
   }
-  if (hi == g_home && !(v & 0x8000)) c = config().home_color;
   if (hi == sel) c = C_SELECTED;
   return c;
+}
+
+// Strongest alert level in the home oblast (for the "Домашній" status block,
+// like On the Prospector map page).
+inline uint8_t home_oblast_level() {
+  if (g_home < 0 || g_home >= MAP_HROMADAS || g_level == nullptr) return LEVEL_NONE;
+  const int ob = MAP_HROMADA[g_home].oblast;
+  uint8_t mx = LEVEL_NONE;
+  for (int i = 0; i < MAP_HROMADAS; i++)
+    if (MAP_HROMADA[i].oblast == ob && g_level[i] > mx) mx = g_level[i];
+  return mx;
+}
+
+inline const char *home_oblast_name() {
+  if (g_home < 0 || g_home >= MAP_HROMADAS) return "";
+  return oblast_name(MAP_HROMADA[g_home].oblast);
 }
 
 // ---------------------------------------------------------------- rasters
@@ -233,12 +265,50 @@ inline void decode_row(bool big, int y, uint16_t *values) {
   }
 }
 
+// Computes the home marker geometry for a rendered w×h map (cx < 0 if hidden).
+inline void marker_pos(int w, int h, bool big, int &cx, int &cy, int &r_out, int &r_in) {
+  cx = -1; cy = -1; r_out = 0; r_in = 0;
+  const Geometry g = geometry(w, h, big);
+  const int *px = g.big ? g_home_big : g_home_small;
+  if (!config().marker || px[0] < 0) return;
+  cx = g.ox + (px[0] * g.dst_w) / g.src_w;
+  cy = g.oy + (px[1] * g.dst_h) / g.src_h;
+  // Prospector uses radius 5/3 on its 252-px map; scale with the rendered width.
+  r_out = std::max(4, (g.dst_w * 5 + 126) / 252);
+  r_in = std::max(2, (g.dst_w * 3 + 126) / 252);
+  if (r_in >= r_out) r_in = std::max(1, r_out - 2);
+}
+
 inline void draw_marker(uint16_t *out, int w, int h, const Geometry &g);
 
 // Fills out (w*h RGB565) with the fitted raster.
-inline void render(uint16_t *out, int w, int h, bool big, int sel) {
+inline void render(uint16_t *out, int w, int h, bool big, int sel, bool with_marker = true) {
   const Geometry g = geometry(w, h, big);
-  for (int i = 0; i < w * h; i++) out[i] = C_BG;
+#ifdef USE_ESP32
+  int pace_left = 4096;
+  auto pace = [&](int pixels) {
+    pace_left -= pixels;
+    if (pace_left <= 0) {
+      esphome::App.feed_wdt();
+      vTaskDelay(1);
+      pace_left = 4096;
+    }
+  };
+#else
+  auto pace = [](int) {};
+#endif
+  for (int y = 0; y < h; y++) {
+    uint16_t *row_out = out + y * w;
+    for (int x = 0; x < w; x++) row_out[x] = C_BG;
+    pace(w);
+  }
+  // Raion-level colours (Prospector default): max level of the raion's hromadas.
+  uint8_t raion_level[MAP_RAION_ROWS] = {};
+  for (int i = 0; i < MAP_HROMADAS; i++) {
+    const int r = MAP_HROMADA[i].raion;
+    const uint8_t lv = level_of(i);
+    if (r >= 0 && r < MAP_RAION_ROWS && lv > raion_level[r]) raion_level[r] = lv;
+  }
   const int max_w = MAP_B_W;
   uint16_t *row = static_cast<uint16_t *>(pmalloc(sizeof(uint16_t) * max_w));
   if (row == nullptr) {
@@ -246,6 +316,7 @@ inline void render(uint16_t *out, int w, int h, bool big, int sel) {
     return;
   }
   int last_sy = -1;
+  const bool show_hromadas = config().show_hromadas;
   for (int ty = 0; ty < g.dst_h; ty++) {
     int sy = (ty * g.src_h) / g.dst_h;
     if (sy != last_sy) {
@@ -253,30 +324,30 @@ inline void render(uint16_t *out, int w, int h, bool big, int sel) {
       last_sy = sy;
     }
     uint16_t *dst = out + (g.oy + ty) * w + g.ox;
-    for (int tx = 0; tx < g.dst_w; tx++) dst[tx] = color_of(row[(tx * g.src_w) / g.dst_w], big, sel);
+    for (int tx = 0; tx < g.dst_w; tx++)
+      dst[tx] = color_of(row[(tx * g.src_w) / g.dst_w], big, sel, raion_level, show_hromadas);
+    pace(g.dst_w);
   }
   pfree(row);
-  draw_marker(out, w, h, g);
+  if (with_marker) draw_marker(out, w, h, g);
 }
 
 // A few pixels of the home hromada are invisible on the country map: mark its
-// centre with a ring (the fill blinks with the alert level).
+// centre like the Prospector display — a black outer circle with a coloured
+// centre (the fill blinks with the alert level).
 inline void draw_marker(uint16_t *out, int w, int h, const Geometry &g) {
-  const int *px = g.big ? g_home_big : g_home_small;
-  if (!config().marker || px[0] < 0) return;
-  int cx = g.ox + (px[0] * g.dst_w) / g.src_w;
-  int cy = g.oy + (px[1] * g.dst_h) / g.src_h;
+  int cx = -1, cy = -1, r_out = 0, r_in = 0;
+  marker_pos(w, h, g.big, cx, cy, r_out, r_in);
+  if (cx < 0) return;
   uint16_t fill = config().home_color;
   if (g_blink && g_home >= 0 && level_of(g_home) != LEVEL_NONE) fill = level_color(level_of(g_home));
-  const int r_out = g.big ? 9 : 4;
-  const int r_in = g.big ? 5 : 2;
   for (int y = -r_out; y <= r_out; y++) {
     for (int x = -r_out; x <= r_out; x++) {
       int d2 = x * x + y * y;
-      if (d2 > r_out * r_out || d2 < r_in * r_in) continue;
+      if (d2 > r_out * r_out) continue;
       int tx = cx + x, ty = cy + y;
       if (tx < 0 || ty < 0 || tx >= w || ty >= h) continue;
-      out[ty * w + tx] = fill;
+      out[ty * w + tx] = d2 <= r_in * r_in ? fill : C_BG;
     }
   }
 }
@@ -332,6 +403,7 @@ inline void centroid(bool big, int *out_x, int *out_y) {
 }
 
 inline void set_home(const std::string &oblast, const std::string &name) {
+  panel_sync::Guard guard;
   config().home_oblast = oblast;
   config().home_name = name;
   g_home = -1;
@@ -545,24 +617,31 @@ inline bool fetch() {
   auto res = esphome::http_request::http_read_fully(container.get(), reinterpret_cast<uint8_t *>(buf), len, 4096, 20000);
   container->end();
   bool ok = res.status == esphome::http_request::HttpReadStatus::OK;
-  if (ok) {
-    buf[len] = 0;
-    // the megainet response starts with {"regions"; a LAN device's with {"updated"
-    if (len > 10 && strncmp(buf, "{\"regions\"", 10) == 0)
-      ok = parse_feed(buf, len);
-    else
-      ok = parse_compact(buf, len) || parse_feed(buf, len);
+  int red = 0, yellow = 0;
+  {
+    // The HTTP read above is blocking and outside the lock; parsing/committing
+    // the new levels is quick and must not race the canvas UI task.
+    panel_sync::Guard guard;
+    if (ok) {
+      buf[len] = 0;
+      // the megainet response starts with {"regions"; a LAN device's with {"updated"
+      if (len > 10 && strncmp(buf, "{\"regions\"", 10) == 0)
+        ok = parse_feed(buf, len);
+      else
+        ok = parse_compact(buf, len) || parse_feed(buf, len);
+    }
+    if (ok) {
+      g_valid = true;
+      g_updated = esphome::millis();
+      g_revision++;
+      for (int i = 0; i < MAP_HROMADAS; i++) {
+        if (g_level[i] == LEVEL_RED) red++;
+        else if (g_level[i] == LEVEL_YELLOW) yellow++;
+      }
+    }
   }
   pfree(buf);
   if (!ok) return false;
-  g_valid = true;
-  g_updated = esphome::millis();
-  g_revision++;
-  int red = 0, yellow = 0;
-  for (int i = 0; i < MAP_HROMADAS; i++) {
-    if (g_level[i] == LEVEL_RED) red++;
-    else if (g_level[i] == LEVEL_YELLOW) yellow++;
-  }
   ESP_LOGI(TAG, "feed ok: %d red, %d yellow, %d unmatched", red, yellow, g_unmatched);
   return true;
 }
@@ -577,6 +656,7 @@ inline bool apply_config(const std::string &json) {
     ESP_LOGW(TAG, "bad settings JSON");
     return false;
   }
+  panel_sync::Guard guard;
   Config &cfg = config();
   if (doc["url"].is<const char *>()) cfg.url = doc["url"].as<const char *>();
   if (doc["key"].is<const char *>()) cfg.key = doc["key"].as<const char *>();
@@ -587,6 +667,7 @@ inline bool apply_config(const std::string &json) {
     if (strlen(hex) == 6) cfg.home_color = static_cast<uint16_t>(strtoul(hex, nullptr, 16));
   }
   if (doc["marker"].is<bool>()) cfg.marker = doc["marker"].as<bool>();
+  if (doc["hromadas"].is<bool>()) cfg.show_hromadas = doc["hromadas"].as<bool>();
   std::string home = doc["home"] | "";
   if (!home.empty()) {
     size_t sep = home.find('|');
@@ -601,6 +682,7 @@ inline bool apply_config(const std::string &json) {
 inline void setup(esphome::http_request::HttpRequestComponent *http) {
   // called once per second from the shared tick: keep it cheap
   if (g_http_req == http && g_level != nullptr) return;
+  panel_sync::Guard guard;
   g_http_req = http;
   if (g_level == nullptr) {
     g_level = static_cast<uint8_t *>(pmalloc(MAP_HROMADAS));
@@ -619,7 +701,13 @@ inline void setup(esphome::http_request::HttpRequestComponent *http) {
 inline void web_poll();
 
 // Ask the next tick to fetch right away (the editor's "Перевірити" button).
-inline void request_refresh() { g_last_try = 0; }
+inline void request_refresh() {
+  // Alert webhooks can burst during mass alerts; refresh the map at most every
+  // 5 s (manual refresh from the editor still works, just not faster).
+  const uint32_t now = esphome::millis();
+  if (g_last_try != 0 && now - g_last_try < 5000) return;
+  g_last_try = 0;
+}
 
 // Called every second: refetch when due, toggle the home marker blink.
 inline void tick() {

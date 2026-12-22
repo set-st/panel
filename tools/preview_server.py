@@ -11,6 +11,8 @@ uses:
                     config/panel/map_big.h and map_tables.h, exactly as
                     config/panel/map_web.h streams it
   GET /api/alerts   levels for a demo alert picture
+  GET /api/screen   a synthetic 1024x600 panel frame (RLE RGB565) for the
+                    live preview
 
 Open http://127.0.0.1:8877/tools/configurator_preview.html#map in a browser.
 The device entities themselves are emulated in the page (localStorage), so
@@ -102,6 +104,58 @@ def build_levels(codes: list[str], hrom: list[tuple[int, int, str]], mode: str) 
     return "".join(digits)
 
 
+
+
+def rgb565(r: int, g: int, b: int) -> int:
+    return ((r >> 3) << 11) | ((g >> 2) << 5) | (b >> 3)
+
+
+def build_screen_rle() -> bytes:
+    """Synthetic 1024x600 panel frame (RLE pairs count, RGB565) for the live preview."""
+    w, h = 1024, 600
+    bg = rgb565(15, 20, 24)
+    top = rgb565(21, 23, 26)
+    card = rgb565(29, 33, 36)
+    dim = rgb565(83, 86, 84)
+    accents = [rgb565(224, 108, 98), rgb565(127, 200, 232), rgb565(233, 196, 106),
+               rgb565(143, 191, 114), rgb565(245, 165, 104), rgb565(155, 142, 232)]
+    # Simple dashboard-like mock: status bar, 4x2 cards, bottom nav.
+    rects = [(0, 0, w, 44, top)]
+    for i, color in enumerate(accents[:4]):
+        cx = 24 + i * 244
+        rects.append((cx, 62, 230, 196, card))
+        rects.append((cx, 62, 230, 8, color))
+        rects.append((cx + 18, 92, 130, 22, dim))
+        rects.append((cx + 18, 132, 170, 64, color))
+    for i, color in enumerate(accents[:4]):
+        cx = 24 + i * 244
+        rects.append((cx, 278, 230, 236, card))
+        rects.append((cx, 278, 230, 8, color))
+        rects.append((cx + 18, 310, 110, 20, dim))
+        rects.append((cx + 18, 350, 194, 120, color))
+    rects.append((0, h - 48, w, 48, top))
+    for i in range(4):
+        rects.append((24 + i * 244, h - 36, 130, 12, accents[i % len(accents)]))
+    out = bytearray()
+    for y in range(h):
+        row = []
+        for x in range(w):
+            c = bg
+            for rx, ry, rw, rh, col in rects:
+                if rx <= x < rx + rw and ry <= y < ry + rh:
+                    c = col
+            row.append(c)
+        i = 0
+        while i < w:
+            c = row[i]
+            j = i + 1
+            while j < w and row[j] == c and j - i < 65535:
+                j += 1
+            out += struct.pack("<HH", j - i, c)
+            i = j
+    return bytes(out)
+
+
 def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--port", type=int, default=8877)
@@ -111,6 +165,7 @@ def main() -> int:
     codes, hrom = parse_tables()
     map_bin = build_map_bin(codes, hrom)
     levels = build_levels(codes, hrom, args.levels)
+    screen_rle = build_screen_rle()
     alerts = json.dumps({
         "valid": True,
         "http": 200,
@@ -134,6 +189,26 @@ def main() -> int:
                 self.end_headers()
                 self.wfile.write(map_bin)
                 return
+            if self.path.split("?")[0] == "/api/screen":
+                self.send_response(200)
+                self.send_header("Content-Type", "application/octet-stream")
+                self.send_header("Cache-Control", "no-store")
+                self.send_header("X-Width", "1024")
+                self.send_header("X-Height", "600")
+                self.send_header("X-Screen-Width", "1024")
+                self.send_header("X-Screen-Height", "600")
+                self.send_header("Content-Length", str(len(screen_rle)))
+                self.end_headers()
+                self.wfile.write(screen_rle)
+                return
+            if self.path.split("?")[0] == "/api/buzzer":
+                body = b'{"ok":true}'
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+                return
             if self.path.split("?")[0] == "/api/alerts":
                 self.send_response(200)
                 self.send_header("Content-Type", "application/json")
@@ -141,9 +216,14 @@ def main() -> int:
                 self.end_headers()
                 self.wfile.write(alerts)
                 return
-            if self.path.split("?")[0] == "/favicon.ico":
-                self.send_response(204)
+            if self.path.split("?")[0] in ("/favicon.ico", "/favicon.png"):
+                icon = (ROOT / "config" / "panel" / "favicon.ico").read_bytes()
+                self.send_response(200)
+                self.send_header("Content-Type", "image/x-icon")
+                self.send_header("Cache-Control", "public, max-age=86400")
+                self.send_header("Content-Length", str(len(icon)))
                 self.end_headers()
+                self.wfile.write(icon)
                 return
             if self.path.split("?")[0] == "/api/airmon/webhook/status":
                 body = json.dumps({

@@ -1,5 +1,7 @@
 # Public firmware: contains no secrets, so CI can build it and publish it in
 # GitHub releases (see README, "Releases and updates over the internet").
+# Default UI is the custom canvas renderer (no LVGL), palette from the
+# Prospector admin. The previous LVGL profile stays in panel-s3-lvgl.yaml.
 #  * Wi-Fi is stored on the device (fallback AP + captive portal / Improv);
 #  * the API encryption key is provisioned by Home Assistant and stored on the
 #    device; LAN OTA uploads must use that key as password (see interval below);
@@ -20,7 +22,7 @@ esphome:
     board_build.flash_mode: dio
     board_build.partitions: partitions.csv
   on_boot:
-    priority: 600 
+    priority: 600
     then:
       - light.turn_on:
           id: display_backlight
@@ -28,8 +30,6 @@ esphome:
       - globals.set:
           id: boot_completed
           value: 'true'
-      - delay: 5s
-      - lvgl.widget.hide: boot_screen
 
 esp32:
   board: esp32s3box
@@ -41,8 +41,15 @@ esp32:
     advanced:
       loop_task_stack_size: 8192
     sdkconfig_options:
-      COMPILER_OPTIMIZATION_SIZE: y
+      CONFIG_COMPILER_OPTIMIZATION_PERF: y
       CONFIG_ESP32S3_DEFAULT_CPU_FREQ_240: "y"
+      # ESP-IDF RGB bounce-buffer mode requires 64-byte data cache lines;
+      # 32-byte lines can cause screen drift.
+      CONFIG_ESP32S3_DATA_CACHE_LINE_64B: y
+      # Restart DMA only when the driver detects a missed bounce refill
+      # (forced restart every VSync itself shifts the pixel stream).
+      CONFIG_LCD_RGB_RESTART_IN_VSYNC: "n"
+      CONFIG_LCD_RGB_ISR_IRAM_SAFE: "y"
       CONFIG_SPIRAM_FETCH_INSTRUCTIONS: y
       CONFIG_SPIRAM_RODATA: y
       CONFIG_ESP_TASK_WDT_TIMEOUT_S: "60"
@@ -70,7 +77,7 @@ external_components:
   - source:
       type: local
       path: components
-    components: [gt911]
+    components: [gt911, rpi_dpi_rgb]
 
 logger:
   level: DEBUG
@@ -115,17 +122,11 @@ ota:
     id: ota_lan
     password: "${lan_ota_password}"
     on_begin:
-      - lvgl.pause:
-      - logger.log: "OTA started, LVGL paused"
-    on_end:
-      - lvgl.resume:
+      - logger.log: "OTA started"
   # Updates from GitHub releases (the "Firmware" update entity below).
   - platform: http_request
     on_begin:
-      - lvgl.pause:
-      - logger.log: "Firmware download started, LVGL paused"
-    on_error:
-      - lvgl.resume:
+      - logger.log: "Firmware download started"
 
 update:
   - platform: http_request
@@ -200,20 +201,10 @@ switch:
     entity_category: "config"
     turn_on_action:
       - logger.log: "Starting Antiburn"
-      - if:
-          condition: lvgl.is_paused
-          then:
-            - lvgl.resume:
-            - lvgl.widget.redraw:
-      - lvgl.pause:
-          show_snow: true
+      - lambda: 'panel_ui::set_antiburn(true);'
     turn_off_action:
       - logger.log: "Stopping Antiburn"
-      - if:
-          condition: lvgl.is_paused
-          then:
-            - lvgl.resume:
-            - lvgl.widget.redraw:
+      - lambda: 'panel_ui::set_antiburn(false);'
 
 interval:
   # LAN OTA password = the API key provisioned by Home Assistant (base64, as
@@ -239,7 +230,7 @@ interval:
     then:
       - if:
           condition:
-            lambda: 'return id(switch_antiburn).state && panel_cards::alarm_level() > 0;'
+            lambda: 'return id(switch_antiburn).state && panel_ui::alarm_level() > 0;'
           then:
             - switch.turn_off: switch_antiburn
 
@@ -304,7 +295,7 @@ touchscreen:
       - lambda: |-
           if (id(idle_counter) == 0) {
             // The touch that wakes the screen must not also press a card.
-            panel_cards::suppress_clicks(700);
+            panel_ui::suppress_clicks(700);
             auto call = id(display_backlight).make_call();
             call.set_brightness(id(current_brightness));
             call.perform();
@@ -313,10 +304,9 @@ touchscreen:
   on_release:
       then:
         - if:
-            condition: lvgl.is_paused
+            condition:
+              lambda: 'return id(switch_antiburn).state;'
             then:
-              - lvgl.resume:
-              - lvgl.widget.redraw:
               - switch.turn_off: switch_antiburn
 
 output:
@@ -332,17 +322,11 @@ light:
     id: display_backlight
     restore_mode: RESTORE_DEFAULT_ON
 
-# --- LVGL MODULAR INTERFACE ---
+# --- CUSTOM CANVAS INTERFACE (no LVGL) ---
 packages:
-  logic: !include base_logic.yaml
-  gui: !include gui.yaml
-  system: !include config/panel/system.yaml
-  runtime_cards: !include config/panel/runtime_cards.yaml
+  system: !include config/panel/system_canvas.yaml
+  runtime_cards: !include config/panel/runtime_cards_canvas.yaml
   screenshot: !include config/panel/screenshot.yaml
-
-lvgl:
-  displays: [my_display]
-  touchscreens: [my_touchscreen]
 
 button:
   - platform: restart

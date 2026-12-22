@@ -20,6 +20,7 @@
 
 #ifdef USE_WEBSERVER
 
+#include "favicon_data.h"
 #include "esphome/components/web_server_base/web_server_base.h"
 
 namespace panel_map {
@@ -48,7 +49,8 @@ class Handler : public AsyncWebHandler {
   bool canHandle(AsyncWebServerRequest *request) const override {
     char buf[AsyncWebServerRequest::URL_BUF_SIZE];
     if (request->method() == HTTP_GET)
-      return request->url_to(buf) == "/api/map.bin" || request->url_to(buf) == "/api/alerts";
+      return request->url_to(buf) == "/api/map.bin" || request->url_to(buf) == "/api/alerts" ||
+             request->url_to(buf) == "/favicon.ico" || request->url_to(buf) == "/favicon.png";
     if (request->method() == HTTP_POST) return request->url_to(buf) == "/api/map/refresh";
     return false;
   }
@@ -63,12 +65,22 @@ class Handler : public AsyncWebHandler {
     }
     if (request->url_to(buf) == "/api/alerts") {
       send_alerts(request);
+    } else if (request->url_to(buf) == "/favicon.ico" || request->url_to(buf) == "/favicon.png") {
+      send_favicon(request);
     } else {
       send_map(request);
     }
   }
 
  protected:
+  static void send_favicon(AsyncWebServerRequest *request) {
+    httpd_req_t *req = *request;
+    httpd_resp_set_type(req, "image/x-icon");
+    httpd_resp_set_hdr(req, "Cache-Control", "public, max-age=86400");
+    httpd_resp_send(req, reinterpret_cast<const char *>(kPanelFaviconIco),
+                    static_cast<ssize_t>(kPanelFaviconIcoLen));
+  }
+
   static void send_alerts(AsyncWebServerRequest *request) {
     httpd_req_t *req = *request;
     std::string body = summary_json();
@@ -143,7 +155,7 @@ inline void poll() {
   if (esphome::web_server_base::global_web_server_base == nullptr) return;
   esphome::web_server_base::global_web_server_base->add_handler(new Handler());  // NOLINT
   g_installed = true;
-  ESP_LOGI(TAG, "Map endpoints: /api/map.bin, /api/alerts");
+  ESP_LOGI(TAG, "Map endpoints: /api/map.bin, /api/alerts, /favicon.ico");
 }
 
 }  // namespace web

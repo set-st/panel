@@ -1,0 +1,165 @@
+# Screen behaviour for the custom canvas UI (no LVGL): brightness, sleep,
+# status-bar data and the 1 s data tick; rendering runs in the panel_ui task
+# on core 0 (started by the 200 ms begin interval below).
+globals:
+  - id: boot_completed
+    type: bool
+    initial_value: 'false'
+  - id: current_brightness
+    type: float
+    restore_value: yes
+    initial_value: '0.8'
+  - id: dim_brightness
+    type: float
+    restore_value: yes
+    initial_value: '0.03'
+  - id: idle_timeout_s
+    type: int
+    restore_value: yes
+    initial_value: '60'
+  - id: idle_counter
+    type: int
+    initial_value: '60'
+
+number:
+  - platform: template
+    name: "Screen Brightness"
+    id: screen_brightness
+    icon: "mdi:brightness-6"
+    entity_category: config
+    unit_of_measurement: "%"
+    min_value: 5
+    max_value: 100
+    step: 1
+    mode: slider
+    update_interval: 5s
+    lambda: 'return id(current_brightness) * 100.0f;'
+    set_action:
+      - lambda: |-
+          id(current_brightness) = x / 100.0f;
+          if (id(idle_counter) > 0) {
+            id(display_backlight).make_call().set_brightness(id(current_brightness)).perform();
+          }
+
+  - platform: template
+    name: "Screen Sleep Timeout"
+    id: screen_sleep_timeout
+    icon: "mdi:timer-sand"
+    entity_category: config
+    unit_of_measurement: "s"
+    min_value: 10
+    max_value: 3600
+    step: 10
+    mode: box
+    update_interval: 5s
+    lambda: 'return id(idle_timeout_s);'
+    set_action:
+      - lambda: |-
+          id(idle_timeout_s) = (int) x;
+          if (id(idle_counter) > id(idle_timeout_s)) id(idle_counter) = id(idle_timeout_s);
+
+  - platform: template
+    name: "Screen Dim Brightness"
+    id: screen_dim_brightness
+    icon: "mdi:brightness-4"
+    entity_category: config
+    unit_of_measurement: "%"
+    min_value: 1
+    max_value: 50
+    step: 1
+    mode: slider
+    update_interval: 5s
+    lambda: 'return id(dim_brightness) * 100.0f;'
+    set_action:
+      - lambda: |-
+          float v = x / 100.0f;
+          if (v > id(current_brightness)) v = id(current_brightness);
+          id(dim_brightness) = v;
+          if (id(idle_counter) <= 0) {
+            id(display_backlight).make_call().set_brightness(id(dim_brightness)).perform();
+          }
+
+interval:
+  - interval: 1s
+    then:
+      - lambda: |-
+          auto now = id(sntp_time).now();
+          if (now.is_valid()) {
+            panel_ui::set_time(now.strftime("%H:%M"), now.strftime("%d.%m.%Y"));
+          } else {
+            panel_ui::set_time("--:--", "");
+          }
+          panel_ui::begin(id(my_touchscreen));
+          panel_map::setup(id(http_map));
+          panel_buzzer::web_poll();
+          static bool buzzer_cfg_applied = false;
+          if (!buzzer_cfg_applied) {
+            panel_buzzer::apply_config(id(panel_buzzer_config).state);
+            buzzer_cfg_applied = true;
+          }
+          panel_airmon::set_rssi(id(wifi_rssi).state, id(wifi_rssi).has_state());
+          auto webhook_secret = panel_webhook::tick(id(http_map), id(panel_webhook_secret).state);
+          if (!webhook_secret.empty()) {
+            id(panel_webhook_secret).make_call().set_value(webhook_secret).perform();
+          }
+          panel_ota::tick();
+          panel_ui::tick();
+          if (panel_ui::take_sleep_request()) {
+            id(idle_counter) = 0;
+            id(display_backlight).make_call().set_brightness(std::min(id(dim_brightness), id(current_brightness))).perform();
+          }
+          static int last_alarm = 0;
+          int alarm = panel_ui::alarm_level();
+          if (alarm > last_alarm && alarm > 0) {
+            id(display_backlight).make_call().set_brightness(id(current_brightness)).perform();
+            id(idle_counter) = id(idle_timeout_s);
+          }
+          last_alarm = alarm;
+          if (id(idle_counter) > 0) {
+            id(idle_counter)--;
+            if (id(idle_counter) == 0) {
+              id(display_backlight).make_call().set_brightness(std::min(id(dim_brightness), id(current_brightness))).perform();
+            }
+          }
+          bool ha_ok = api::global_api_server != nullptr && api::global_api_server->is_connected();
+          panel_ui::set_ha(ha_ok);
+          if (id(wifi_rssi).has_state() && !std::isnan(id(wifi_rssi).state)) {
+            panel_ui::set_wifi(id(wifi_rssi).state, true);
+          } else {
+            panel_ui::set_wifi(0.0f, false);
+          }
+          if (id(internal_bat_pct).has_state() && !std::isnan(id(internal_bat_pct).state)) {
+            panel_ui::set_battery(id(internal_bat_pct).state);
+          } else {
+            panel_ui::set_battery(NAN);
+          }
+  # Create the canvas UI task as soon as possible (idempotent); rendering and
+  # framebuffer flushing then run on core 0, while this loop stays on core 1.
+  - interval: 200ms
+    then:
+      - lambda: |-
+          panel_ui::begin(id(my_touchscreen));
+          float pb;
+          if (panel_ui::take_pending_brightness(pb)) {
+            id(screen_brightness).make_call().set_value(pb).perform();
+          }
+          int pt;
+          if (panel_ui::take_pending_timeout(pt)) {
+            id(screen_sleep_timeout).make_call().set_value(pt).perform();
+          }
+          float pd;
+          if (panel_ui::take_pending_dim(pd)) {
+            id(screen_dim_brightness).make_call().set_value(pd).perform();
+          }
+          int pa;
+          if (panel_ui::take_pending_antiburn(pa)) {
+            if (pa) id(switch_antiburn).turn_on();
+            else id(switch_antiburn).turn_off();
+          }
+          panel_ui::set_screen_settings(id(current_brightness) * 100.0f, id(idle_timeout_s),
+                                        id(dim_brightness) * 100.0f, id(switch_antiburn).state);
+
+  # Buzzer note/sweep playback (non-blocking tune player, ~15 ms sweep step).
+  - interval: 20ms
+    then:
+      - lambda: 'panel_buzzer::tick();'

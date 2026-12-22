@@ -44,7 +44,8 @@ font:
   - file: "gfonts://Roboto"
     id: roboto_60
     size: 60
-    bpp: 2
+    bpp: 4
+    glyphs: "0123456789-°"
   - file: "font/materialdesignicons-webfont.ttf"
     id: mdi_20
     size: 20

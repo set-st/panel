@@ -46,6 +46,7 @@
 #include "panel_icons.h"
 #include "panel_map.h"
 #include "panel_airmon.h"
+#include "panel_weather_icon.h"
 
 namespace panel_cards {
 
@@ -68,6 +69,26 @@ struct Page {
   std::string title;
   std::string icon;
   bool nav = true;
+};
+
+// Lazily allocated widgets of the weather card (one slot only). Keeping these
+// pointers out of Widgets[24] saves ~5 KB of scarce internal RAM.
+struct WeatherCardUi {
+  lv_obj_t *icon_img = nullptr;
+  lv_image_dsc_t *icon_dsc = nullptr;
+  uint16_t *icon_buf = nullptr;
+  int icon_alloc = 0;
+  lv_obj_t *temp = nullptr;
+  lv_obj_t *text = nullptr;
+  lv_obj_t *det = nullptr;
+  lv_obj_t *div = nullptr;
+  lv_obj_t *upd = nullptr;
+  lv_obj_t *day_icon[3] = {};
+  lv_image_dsc_t *day_dsc[3] = {};
+  uint16_t *day_buf[3] = {};
+  int day_alloc = 0;
+  lv_obj_t *day_label[3] = {};
+  lv_obj_t *day_temp[3] = {};
 };
 
 struct Widgets {
@@ -96,6 +117,22 @@ struct Widgets {
   lv_image_dsc_t *bar_dsc = nullptr;
   uint16_t *bar_buf = nullptr;
   int bar_alloc_w = 0, bar_alloc_h = 0;
+  // Prospector-style outages card text
+  lv_obj_t *out_title = nullptr;
+  lv_obj_t *out_hours = nullptr;
+  lv_obj_t *out_time = nullptr;
+  lv_obj_t *out_next = nullptr;
+  lv_obj_t *out_upd = nullptr;
+  lv_obj_t *out_labels_box = nullptr;
+  std::vector<lv_obj_t *> out_labels;
+  // Prospector-style map card legend and home-oblast status
+  lv_obj_t *map_legend = nullptr;
+  lv_obj_t *map_home = nullptr;
+  lv_obj_t *map_home_name = nullptr;
+  lv_obj_t *map_home_level = nullptr;
+  lv_obj_t *map_home_dot = nullptr;
+  // Prospector-style weather card (allocated on demand for that card only)
+  WeatherCardUi *wx = nullptr;
 };
 
 // Chart history: CHART_POINTS buckets over the period, each the average of the
@@ -187,6 +224,7 @@ inline lv_obj_t *g_nav = nullptr;
 inline lv_obj_t *g_header_label = nullptr;
 inline const lv_font_t *g_icon_font = nullptr;
 inline const lv_font_t *g_text_font = nullptr;
+inline const lv_font_t *g_weather_big_font = nullptr;
 inline lv_obj_t *g_page_bg = nullptr;  // page background recoloured during an alarm
 inline std::vector<lv_obj_t *> g_nav_buttons;  // index = page, nullptr if not in menu
 
@@ -292,6 +330,125 @@ inline void set_state(lv_obj_t *obj, lv_state_t state, bool on) {
   } else {
     lv_obj_clear_state(obj, state);
   }
+}
+
+// Prospector palettes are RGB565 (panel_map / panel_airmon), while LVGL
+// lv_color_hex() expects 24-bit RGB888. Convert before passing to styles.
+inline uint32_t rgb565_to_rgb888(uint16_t c) {
+  const uint32_t r = (c >> 11) & 0x1F, g = (c >> 5) & 0x3F, b = c & 0x1F;
+  return ((r * 255 / 31) << 16) | ((g * 255 / 63) << 8) | (b * 255 / 31);
+}
+
+// Small LVGL constructors shared by the Prospector-style outages and map cards.
+inline lv_obj_t *new_label(lv_obj_t *parent, const lv_font_t *font, uint32_t color) {
+  lv_obj_t *label = lv_label_create(parent);
+  if (font != nullptr) lv_obj_set_style_text_font(label, font, 0);
+  lv_obj_set_style_text_color(label, lv_color_hex(color), 0);
+  lv_obj_set_style_bg_opa(label, LV_OPA_TRANSP, 0);
+  lv_obj_set_style_pad_all(label, 0, 0);
+  lv_obj_remove_flag(label, LV_OBJ_FLAG_CLICKABLE);
+  return label;
+}
+
+inline lv_obj_t *new_box(lv_obj_t *parent, uint32_t color, int w, int h, int radius = 0) {
+  lv_obj_t *box = lv_obj_create(parent);
+  lv_obj_remove_style_all(box);
+  lv_obj_set_size(box, w, h);
+  lv_obj_set_style_bg_color(box, lv_color_hex(rgb565_to_rgb888(color)), 0);
+  lv_obj_set_style_bg_opa(box, LV_OPA_COVER, 0);
+  lv_obj_set_style_radius(box, radius, 0);
+  lv_obj_remove_flag(box, LV_OBJ_FLAG_CLICKABLE);
+  lv_obj_remove_flag(box, LV_OBJ_FLAG_SCROLLABLE);
+  return box;
+}
+
+inline const lv_font_t *small_font_or_text() {
+  return g_small_font != nullptr ? g_small_font : g_text_font;
+}
+
+inline lv_obj_t *build_legend(lv_obj_t *parent, const lv_font_t *font = nullptr) {
+  if (font == nullptr) font = small_font_or_text();
+  const int box_sz = font == g_text_font ? 12 : 9;
+  lv_obj_t *legend = lv_obj_create(parent);
+  lv_obj_remove_style_all(legend);
+  lv_obj_set_size(legend, LV_SIZE_CONTENT, LV_SIZE_CONTENT);
+  lv_obj_set_style_pad_hor(legend, 6, 0);
+  lv_obj_set_style_pad_ver(legend, 2, 0);
+  lv_obj_set_layout(legend, LV_LAYOUT_FLEX);
+  lv_obj_set_flex_flow(legend, LV_FLEX_FLOW_ROW);
+  lv_obj_set_flex_align(legend, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
+  lv_obj_set_style_pad_column(legend, font == g_text_font ? 10 : 7, 0);
+  lv_obj_remove_flag(legend, LV_OBJ_FLAG_CLICKABLE);
+  lv_obj_remove_flag(legend, LV_OBJ_FLAG_SCROLLABLE);
+  const uint16_t colors[] = {panel_map::C_CLEAR, panel_map::C_YELLOW, panel_map::C_RED};
+  const char *titles[] = {"Спокій", "Загроза", "Тривога"};
+  for (int i = 0; i < 3; i++) {
+    new_box(legend, colors[i], box_sz, box_sz, 0);
+    lv_obj_t *label = new_label(legend, font, 0xFFFFFF);
+    lv_label_set_text(label, titles[i]);
+  }
+  return legend;
+}
+
+// "Домашній / <область> / ● <рівень>" block under the western tip of the map,
+// exactly like drawHomeRegionStatus on the Prospector display.
+inline lv_obj_t *build_home_box(lv_obj_t *parent, lv_obj_t *&name, lv_obj_t *&level, lv_obj_t *&dot,
+                                const lv_font_t *font = nullptr) {
+  if (font == nullptr) font = small_font_or_text();
+  const int name_w = font == g_text_font ? 172 : 118;
+  const int dot_sz = font == g_text_font ? 12 : 8;
+  lv_obj_t *box = lv_obj_create(parent);
+  lv_obj_remove_style_all(box);
+  lv_obj_set_size(box, LV_SIZE_CONTENT, LV_SIZE_CONTENT);
+  lv_obj_set_style_bg_color(box, lv_color_hex(0x000000), 0);
+  lv_obj_set_style_bg_opa(box, LV_OPA_COVER, 0);
+  lv_obj_set_style_pad_all(box, 4, 0);
+  lv_obj_set_layout(box, LV_LAYOUT_FLEX);
+  lv_obj_set_flex_flow(box, LV_FLEX_FLOW_COLUMN);
+  lv_obj_set_style_pad_row(box, 1, 0);
+  lv_obj_remove_flag(box, LV_OBJ_FLAG_CLICKABLE);
+  lv_obj_remove_flag(box, LV_OBJ_FLAG_SCROLLABLE);
+  lv_obj_t *caption = new_label(box, font, rgb565_to_rgb888(0x8410));
+  lv_label_set_text(caption, "Домашній");
+  name = new_label(box, font, 0xFFFFFF);
+  lv_obj_set_width(name, name_w);
+  lv_label_set_long_mode(name, LV_LABEL_LONG_DOT);
+  lv_obj_t *row = lv_obj_create(box);
+  lv_obj_remove_style_all(row);
+  lv_obj_set_size(row, LV_SIZE_CONTENT, LV_SIZE_CONTENT);
+  lv_obj_set_layout(row, LV_LAYOUT_FLEX);
+  lv_obj_set_flex_flow(row, LV_FLEX_FLOW_ROW);
+  lv_obj_set_flex_align(row, LV_FLEX_ALIGN_START, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
+  lv_obj_set_style_pad_column(row, 5, 0);
+  lv_obj_remove_flag(row, LV_OBJ_FLAG_CLICKABLE);
+  lv_obj_remove_flag(row, LV_OBJ_FLAG_SCROLLABLE);
+  dot = new_box(row, panel_map::C_CLEAR, dot_sz, dot_sz, dot_sz / 2);
+  level = new_label(row, font, rgb565_to_rgb888(panel_map::C_CLEAR));
+  lv_label_set_text(level, "Спокій");
+  return box;
+}
+
+inline void update_home_box(lv_obj_t *box, lv_obj_t *name, lv_obj_t *level, lv_obj_t *dot) {
+  if (box == nullptr) return;
+  if (panel_map::g_home < 0) {
+    set_hidden(box, true);
+    return;
+  }
+  std::string nm = panel_map::home_oblast_name();
+  // UTF-8: " обл." is 8 bytes (space + 2 bytes each for о, б, л + dot);
+  // erasing fewer bytes leaves a broken continuation byte on screen.
+  static const char *const obl_suffix = " обл.";
+  const size_t pos = nm.find(obl_suffix);
+  if (pos != std::string::npos) nm.erase(pos, strlen(obl_suffix));
+  if (name != nullptr) lv_label_set_text(name, nm.c_str());
+  const uint8_t lv = panel_map::home_oblast_level();
+  const uint16_t color = panel_map::level_color(lv);
+  if (level != nullptr) {
+    lv_label_set_text(level, panel_map::level_text(lv));
+    lv_obj_set_style_text_color(level, lv_color_hex(rgb565_to_rgb888(color)), 0);
+  }
+  if (dot != nullptr) lv_obj_set_style_bg_color(dot, lv_color_hex(rgb565_to_rgb888(color)), 0);
+  set_hidden(box, false);
 }
 
 // ----------------------------------------------------------------- alarm
@@ -576,10 +733,16 @@ struct MapOverlay {
   lv_obj_t *info = nullptr;
   lv_obj_t *name = nullptr;
   lv_obj_t *sub = nullptr;
+  lv_obj_t *info_dot = nullptr;
+  lv_obj_t *home = nullptr;
+  lv_obj_t *home_name = nullptr;
+  lv_obj_t *home_level = nullptr;
+  lv_obj_t *home_dot = nullptr;
   lv_image_dsc_t dsc;
   uint16_t *buf = nullptr;
   int alloc_w = 0, alloc_h = 0;
   int w = 0, h = 0;
+  int map_h = 0;  // map image height; bottom band holds the legend
   int sel = -1;
 };
 inline MapOverlay g_map;
@@ -629,7 +792,7 @@ inline void map_overlay_click(lv_event_t *e) {
   lv_indev_get_point(indev, &point);
   lv_area_t area;
   lv_obj_get_coords(g_map.root, &area);
-  const int hit = panel_map::hromada_at(point.x - area.x1, point.y - area.y1, g_map.w, g_map.h, true);
+  const int hit = panel_map::hromada_at(point.x - area.x1, point.y - area.y1, g_map.w, g_map.map_h, true);
   if (hit < 0) {
     // a tap outside Ukraine closes the hromada card first, then the map
     if (g_map.sel >= 0) {
@@ -665,24 +828,48 @@ inline void map_duration(int hromada, char *buf, size_t size) {
 
 inline void map_overlay_refresh() {
   if (g_map.root == nullptr || g_map.img == nullptr) return;
-  map_render_into(g_map.img, g_map.dsc, g_map.buf, g_map.alloc_w, g_map.alloc_h, g_map.w, g_map.h, true, g_map.sel);
+  map_render_into(g_map.img, g_map.dsc, g_map.buf, g_map.alloc_w, g_map.alloc_h, g_map.w, g_map.map_h, true, g_map.sel);
   if (g_map.info == nullptr) return;
   if (g_map.sel < 0) {
     lv_obj_add_flag(g_map.info, LV_OBJ_FLAG_HIDDEN);
+    if (g_map.legend != nullptr) lv_obj_clear_flag(g_map.legend, LV_OBJ_FLAG_HIDDEN);
+    update_home_box(g_map.home, g_map.home_name, g_map.home_level, g_map.home_dot);
     return;
   }
+  if (g_map.legend != nullptr) lv_obj_add_flag(g_map.legend, LV_OBJ_FLAG_HIDDEN);
+  set_hidden(g_map.home, true);
   const int hi = g_map.sel;
   char dur[40];
   map_duration(hi, dur, sizeof(dur));
   lv_label_set_text(g_map.name, MAP_HROMADA[hi].name);
-  std::string sub = panel_map::oblast_name(MAP_HROMADA[hi].oblast);
-  sub += " · ";
-  sub += panel_map::level_text(panel_map::level_of(hi));
-  if (dur[0]) {
-    sub += " · ";
-    sub += dur;
+  const std::string oblast = panel_map::oblast_name(MAP_HROMADA[hi].oblast);
+  std::string ob_short = oblast;
+  static const char *const obl_suffix = " обл.";
+  const size_t pos = ob_short.find(obl_suffix);
+  if (pos != std::string::npos) ob_short.erase(pos, strlen(obl_suffix));
+  const std::string lvl = panel_map::level_text(panel_map::level_of(hi));
+  std::string opts[4];
+  opts[0] = oblast + " · " + lvl + (dur[0] ? " " + std::string(dur) : "");
+  opts[1] = ob_short + " · " + lvl + (dur[0] ? " " + std::string(dur) : "");
+  opts[2] = ob_short + (dur[0] ? " · " + std::string(dur) : " · " + lvl);
+  opts[3] = dur[0] ? std::string(dur) : ob_short;
+  const lv_font_t *font = small_font_or_text();
+  std::string sub = opts[3];
+  for (const auto &candidate : opts) {
+    if (font == nullptr) {
+      sub = candidate;
+      break;
+    }
+    lv_point_t sz;
+    lv_text_get_size(&sz, candidate.c_str(), font, 0, 0, LV_COORD_MAX, LV_TEXT_FLAG_NONE);
+    if (sz.x <= 420 - 28 - 16) {
+      sub = candidate;
+      break;
+    }
   }
   lv_label_set_text(g_map.sub, sub.c_str());
+  const uint16_t color = panel_map::level_color(panel_map::level_of(hi));
+  if (g_map.info_dot != nullptr) lv_obj_set_style_bg_color(g_map.info_dot, lv_color_hex(rgb565_to_rgb888(color)), 0);
   lv_obj_clear_flag(g_map.info, LV_OBJ_FLAG_HIDDEN);
   lv_obj_move_foreground(g_map.info);
 }
@@ -698,7 +885,7 @@ inline void map_overlay_build() {
   // and the map needs its real size right now
   lv_obj_set_size(root, screen_w, screen_h - 100);
   lv_obj_set_pos(root, 0, 50);
-  lv_obj_set_style_bg_color(root, lv_color_hex(0x05080A), 0);
+  lv_obj_set_style_bg_color(root, lv_color_hex(0x000000), 0);
   lv_obj_set_style_bg_opa(root, LV_OPA_COVER, 0);
   lv_obj_set_style_radius(root, 0, 0);
   lv_obj_set_style_pad_all(root, 0, 0);
@@ -708,62 +895,44 @@ inline void map_overlay_build() {
   g_map.root = root;
   g_map.w = screen_w;
   g_map.h = screen_h - 100;
+  const int legend_h = 34;
+  g_map.map_h = g_map.h - legend_h;
 
   g_map.img = lv_image_create(root);
-  lv_obj_center(g_map.img);
   lv_obj_remove_flag(g_map.img, LV_OBJ_FLAG_CLICKABLE);
-  lv_obj_set_size(g_map.img, g_map.w, g_map.h);
+  lv_obj_set_size(g_map.img, g_map.w, g_map.map_h);
+  lv_obj_align(g_map.img, LV_ALIGN_TOP_MID, 0, 0);
 
-  // legend: a row of "box + label" pairs along the bottom of the map
-  lv_obj_t *legend = lv_obj_create(root);
-  lv_obj_remove_style_all(legend);
-  lv_obj_set_size(legend, LV_SIZE_CONTENT, 26);
-  lv_obj_align(legend, LV_ALIGN_BOTTOM_MID, 0, -8);
-  lv_obj_set_style_bg_color(legend, lv_color_hex(0x000000), 0);
-  lv_obj_set_style_bg_opa(legend, LV_OPA_50, 0);
-  lv_obj_set_style_radius(legend, 6, 0);
-  lv_obj_set_style_pad_hor(legend, 12, 0);
-  lv_obj_set_style_pad_ver(legend, 3, 0);
-  lv_obj_set_layout(legend, LV_LAYOUT_FLEX);
-  lv_obj_set_flex_flow(legend, LV_FLEX_FLOW_ROW);
-  lv_obj_set_flex_align(legend, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
-  lv_obj_set_style_pad_column(legend, 16, 0);
-  const uint16_t colors[] = {panel_map::C_CLEAR, panel_map::C_YELLOW, panel_map::C_RED};
-  const char *titles[] = {"Спокій", "Загроза", "Тривога"};
-  for (int i = 0; i < 3; i++) {
-    lv_obj_t *box = lv_obj_create(legend);
-    lv_obj_remove_style_all(box);
-    lv_obj_set_size(box, 14, 14);
-    lv_obj_set_style_bg_color(box, map_color(colors[i]), 0);
-    lv_obj_set_style_bg_opa(box, LV_OPA_COVER, 0);
-    lv_obj_set_style_radius(box, 3, 0);
-    lv_obj_t *label = lv_label_create(legend);
-    lv_label_set_text(label, titles[i]);
-    if (g_small_font != nullptr) lv_obj_set_style_text_font(label, g_small_font, 0);
-    lv_obj_set_style_text_color(label, lv_color_hex(0xDDDDDD), 0);
-  }
-  g_map.legend = legend;
+  // legend along the bottom black band, centred (no pill, as on Prospector)
+  g_map.legend = build_legend(root, g_text_font);
+  lv_obj_align(g_map.legend, LV_ALIGN_BOTTOM_MID, 0, -2);
 
-  // tapped hromada: name, oblast, level and how long it has been active
+  // home-oblast status at the left side; hidden while a hromada card is open
+  g_map.home = build_home_box(root, g_map.home_name, g_map.home_level, g_map.home_dot, g_text_font);
+  lv_obj_align(g_map.home, LV_ALIGN_BOTTOM_LEFT, 16, -(legend_h + 14));
+
+  // tapped hromada: bottom-centre card like the Prospector map page
   lv_obj_t *info = lv_obj_create(root);
   lv_obj_remove_style_all(info);
   lv_obj_set_size(info, 420, 78);
-  lv_obj_align(info, LV_ALIGN_TOP_LEFT, 16, 16);
-  lv_obj_set_style_bg_color(info, lv_color_hex(0x101820), 0);
-  lv_obj_set_style_bg_opa(info, LV_OPA_90, 0);
+  lv_obj_align(info, LV_ALIGN_BOTTOM_MID, 0, -(legend_h + 10));
+  lv_obj_set_style_bg_color(info, lv_color_hex(rgb565_to_rgb888(0x18C3)), 0);
+  lv_obj_set_style_bg_opa(info, LV_OPA_COVER, 0);
   lv_obj_set_style_radius(info, 10, 0);
   lv_obj_set_style_border_width(info, 2, 0);
-  lv_obj_set_style_border_color(info, lv_color_hex(0x2A3B47), 0);
-  lv_obj_set_style_pad_all(info, 12, 0);
+  lv_obj_set_style_border_color(info, lv_color_hex(rgb565_to_rgb888(0x4208)), 0);
+  lv_obj_set_style_pad_all(info, 0, 0);
   lv_obj_clear_flag(info, LV_OBJ_FLAG_SCROLLABLE);
-  g_map.name = lv_label_create(info);
-  if (g_text_font != nullptr) lv_obj_set_style_text_font(g_map.name, g_text_font, 0);
-  lv_obj_set_style_text_color(g_map.name, lv_color_hex(0xFFFFFF), 0);
-  lv_obj_align(g_map.name, LV_ALIGN_TOP_LEFT, 0, 0);
-  g_map.sub = lv_label_create(info);
-  if (g_small_font != nullptr) lv_obj_set_style_text_font(g_map.sub, g_small_font, 0);
-  lv_obj_set_style_text_color(g_map.sub, lv_color_hex(0xAAAAAA), 0);
-  lv_obj_align(g_map.sub, LV_ALIGN_BOTTOM_LEFT, 0, 0);
+  g_map.info_dot = new_box(info, panel_map::C_CLEAR, 10, 10, 5);
+  lv_obj_align(g_map.info_dot, LV_ALIGN_LEFT_MID, 16, 0);
+  g_map.name = new_label(info, g_text_font, 0xFFFFFF);
+  lv_obj_set_width(g_map.name, 370);
+  lv_label_set_long_mode(g_map.name, LV_LABEL_LONG_DOT);
+  lv_obj_align(g_map.name, LV_ALIGN_TOP_LEFT, 32, 10);
+  g_map.sub = new_label(info, small_font_or_text(), rgb565_to_rgb888(0x8410));
+  lv_obj_set_width(g_map.sub, 380);
+  lv_label_set_long_mode(g_map.sub, LV_LABEL_LONG_DOT);
+  lv_obj_align(g_map.sub, LV_ALIGN_BOTTOM_LEFT, 14, -12);
   g_map.info = info;
   lv_obj_add_flag(info, LV_OBJ_FLAG_HIDDEN);
 
@@ -792,6 +961,700 @@ inline void map_overlay_open() {
   lv_obj_clear_flag(g_map.root, LV_OBJ_FLAG_HIDDEN);
   lv_obj_move_foreground(g_map.root);
   // ignore the rest of the tap that opened the overlay
+  g_clicks_blocked_until = esphome::millis() + 250;
+}
+
+inline std::string deg_text(float v);
+inline std::string age_text(bool valid, uint32_t fetched_ms);
+inline void set_weather_image(lv_obj_t *img, lv_image_dsc_t *dsc, uint16_t *&buf, int &alloc, int sz,
+                              const std::string &icon, bool is_day);
+
+// ------------------------------------------- outages detail overlay
+
+struct OutagesOverlay {
+  lv_obj_t *root = nullptr;
+  lv_obj_t *close = nullptr;
+  lv_obj_t *left = nullptr;
+  lv_obj_t *right = nullptr;
+  lv_obj_t *title = nullptr;
+  lv_obj_t *sub = nullptr;
+  lv_obj_t *attention = nullptr;
+  lv_obj_t *hours = nullptr;
+  lv_obj_t *time = nullptr;
+  lv_obj_t *next = nullptr;
+  lv_obj_t *bar_img = nullptr;
+  lv_image_dsc_t *bar_dsc = nullptr;
+  uint16_t *bar_buf = nullptr;
+  int bar_alloc_w = 0, bar_alloc_h = 0;
+  lv_obj_t *labels_box = nullptr;
+  std::vector<lv_obj_t *> labels;
+  lv_obj_t *periods_box = nullptr;
+  lv_obj_t *pt_out = nullptr;
+  lv_obj_t *pt_on = nullptr;
+  lv_obj_t *hist_title = nullptr;
+  lv_obj_t *hist_empty = nullptr;
+  lv_obj_t *hist_list = nullptr;
+  std::vector<lv_obj_t *> hist_rows;
+  std::vector<lv_obj_t *> hist_texts;
+  int root_w = 0, root_h = 0, left_w = 0, right_w = 0;
+  bool close_pending = false;
+};
+inline OutagesOverlay g_outages_overlay;
+
+struct WeatherOverlay {
+  lv_obj_t *root = nullptr;
+  lv_obj_t *close = nullptr;
+  lv_obj_t *title = nullptr;
+  lv_obj_t *sub = nullptr;
+  lv_obj_t *cur_img = nullptr;
+  lv_image_dsc_t *cur_dsc = nullptr;
+  uint16_t *cur_buf = nullptr;
+  int cur_alloc = 0;
+  lv_obj_t *temp = nullptr;
+  lv_obj_t *text = nullptr;
+  lv_obj_t *stats = nullptr;
+  lv_obj_t *hours_title = nullptr;
+  lv_obj_t *hour_strip = nullptr;
+  lv_image_dsc_t *hour_dsc = nullptr;
+  uint16_t *hour_buf = nullptr;
+  int hour_w = 0, hour_h = 0;
+  lv_obj_t *hour_lbl[panel_airmon::HOURLY_MAX] = {};
+  lv_obj_t *days_title = nullptr;
+  lv_obj_t *day_strip = nullptr;
+  lv_image_dsc_t *day_dsc = nullptr;
+  uint16_t *day_buf = nullptr;
+  int day_w = 0, day_h = 0;
+  uint16_t *tmp_buf = nullptr;
+  int tmp_sz = 0;
+  lv_obj_t *day_lbl[panel_airmon::FORECAST_DAYS] = {};
+  lv_obj_t *foot = nullptr;
+  int root_w = 0, root_h = 0;
+  bool close_pending = false;
+};
+inline WeatherOverlay g_weather_overlay;
+
+inline lv_obj_t *make_overlay_close(lv_obj_t *root, lv_event_cb_t cb) {
+  lv_obj_t *close = lv_button_create(root);
+  lv_obj_set_size(close, 46, 46);
+  lv_obj_align(close, LV_ALIGN_TOP_RIGHT, -14, 14);
+  lv_obj_set_style_bg_color(close, lv_color_hex(0x101820), 0);
+  lv_obj_set_style_border_color(close, lv_color_hex(0x2A3440), 0);
+  lv_obj_set_style_radius(close, 23, 0);
+  lv_obj_set_style_shadow_width(close, 0, 0);
+  lv_obj_add_event_cb(close, cb, LV_EVENT_CLICKED, nullptr);
+  lv_obj_t *x = lv_label_create(close);
+  lv_label_set_text(x, "\U000F0156");
+  if (g_icon_font != nullptr) lv_obj_set_style_text_font(x, g_icon_font, 0);
+  lv_obj_set_style_text_color(x, lv_color_hex(0xFFFFFF), 0);
+  lv_obj_center(x);
+  return close;
+}
+
+inline void outages_overlay_destroy() {
+  OutagesOverlay &ui = g_outages_overlay;
+  if (ui.root != nullptr) lv_obj_delete(ui.root);
+  if (ui.bar_dsc != nullptr) delete ui.bar_dsc;
+  if (ui.bar_buf != nullptr) panel_map::pfree(ui.bar_buf);
+  ui = OutagesOverlay{};
+}
+
+inline void outages_overlay_close_click(lv_event_t *e) {
+  // Deleting the root while its button is dispatching LV_EVENT_CLICKED is
+  // unsafe; hide it now and let tick() free it.
+  if (g_outages_overlay.root != nullptr) lv_obj_add_flag(g_outages_overlay.root, LV_OBJ_FLAG_HIDDEN);
+  g_outages_overlay.close_pending = true;
+}
+
+inline void outages_overlay_build() {
+  if (g_outages_overlay.root != nullptr) return;
+  OutagesOverlay &ui = g_outages_overlay;
+  ui.root_w = lv_obj_get_width(lv_screen_active());
+  ui.root_h = lv_obj_get_height(lv_screen_active()) - 100;
+  const int margin = 20, gap = 24;
+  ui.right_w = ui.root_w >= 900 ? 360 : ui.root_w / 3;
+  ui.left_w = ui.root_w - 2 * margin - gap - ui.right_w;
+
+  lv_obj_t *root = lv_obj_create(lv_layer_top());
+  lv_obj_remove_style_all(root);
+  lv_obj_set_size(root, ui.root_w, ui.root_h);
+  lv_obj_set_pos(root, 0, 50);
+  lv_obj_set_style_bg_color(root, lv_color_hex(0x000000), 0);
+  lv_obj_set_style_bg_opa(root, LV_OPA_COVER, 0);
+  lv_obj_remove_flag(root, LV_OBJ_FLAG_SCROLLABLE);
+  ui.root = root;
+  ui.close = make_overlay_close(root, outages_overlay_close_click);
+
+  lv_obj_t *left = lv_obj_create(root);
+  lv_obj_remove_style_all(left);
+  lv_obj_set_size(left, ui.left_w, ui.root_h - 24);
+  lv_obj_set_pos(left, margin, 12);
+  lv_obj_remove_flag(left, LV_OBJ_FLAG_CLICKABLE);
+  lv_obj_remove_flag(left, LV_OBJ_FLAG_SCROLLABLE);
+  ui.left = left;
+  const lv_font_t *small = small_font_or_text();
+
+  ui.title = new_label(left, g_text_font, 0x3BA7FF);
+  lv_label_set_text(ui.title, "Відключення");
+  ui.sub = new_label(left, small, rgb565_to_rgb888(0x8410));
+  lv_obj_set_width(ui.sub, ui.left_w);
+  lv_label_set_long_mode(ui.sub, LV_LABEL_LONG_DOT);
+  ui.attention = new_label(left, small, rgb565_to_rgb888(0xFE40));
+  lv_obj_set_width(ui.attention, ui.left_w);
+  lv_obj_set_height(ui.attention, 38);
+  lv_label_set_long_mode(ui.attention, LV_LABEL_LONG_WRAP);
+  ui.hours = new_label(left, g_text_font, 0xFFFFFF);
+  ui.time = new_label(left, g_text_font, rgb565_to_rgb888(0xFE40));
+  ui.next = new_label(left, g_text_font, 0xFFFFFF);
+  lv_obj_set_width(ui.next, ui.left_w);
+  lv_label_set_long_mode(ui.next, LV_LABEL_LONG_DOT);
+  ui.bar_img = lv_image_create(left);
+  lv_obj_remove_flag(ui.bar_img, LV_OBJ_FLAG_CLICKABLE);
+  ui.bar_dsc = new lv_image_dsc_t();
+  ui.labels_box = lv_obj_create(left);
+  lv_obj_remove_style_all(ui.labels_box);
+  lv_obj_set_width(ui.labels_box, ui.left_w);
+  lv_obj_set_height(ui.labels_box, 26);
+  lv_obj_set_layout(ui.labels_box, LV_LAYOUT_FLEX);
+  lv_obj_set_flex_flow(ui.labels_box, LV_FLEX_FLOW_ROW);
+  lv_obj_set_flex_align(ui.labels_box, LV_FLEX_ALIGN_SPACE_BETWEEN, LV_FLEX_ALIGN_START, LV_FLEX_ALIGN_START);
+  lv_obj_remove_flag(ui.labels_box, LV_OBJ_FLAG_CLICKABLE);
+  lv_obj_remove_flag(ui.labels_box, LV_OBJ_FLAG_SCROLLABLE);
+  for (int k = 0; k < 5; k++) {
+    lv_obj_t *l = new_label(ui.labels_box, g_text_font, rgb565_to_rgb888(0x8410));
+    ui.labels.push_back(l);
+  }
+  ui.periods_box = lv_obj_create(left);
+  lv_obj_remove_style_all(ui.periods_box);
+  lv_obj_set_width(ui.periods_box, ui.left_w);
+  lv_obj_set_layout(ui.periods_box, LV_LAYOUT_FLEX);
+  lv_obj_set_flex_flow(ui.periods_box, LV_FLEX_FLOW_ROW);
+  lv_obj_set_style_pad_column(ui.periods_box, 16, 0);
+  lv_obj_remove_flag(ui.periods_box, LV_OBJ_FLAG_CLICKABLE);
+  lv_obj_remove_flag(ui.periods_box, LV_OBJ_FLAG_SCROLLABLE);
+  const int col_w = (ui.left_w - 16) / 2;
+  ui.pt_out = new_label(ui.periods_box, small, rgb565_to_rgb888(0xFA69));
+  lv_obj_set_width(ui.pt_out, col_w);
+  lv_label_set_long_mode(ui.pt_out, LV_LABEL_LONG_WRAP);
+  ui.pt_on = new_label(ui.periods_box, small, rgb565_to_rgb888(0x4F2D));
+  lv_obj_set_width(ui.pt_on, col_w);
+  lv_label_set_long_mode(ui.pt_on, LV_LABEL_LONG_WRAP);
+
+  lv_obj_t *right = lv_obj_create(root);
+  lv_obj_remove_style_all(right);
+  lv_obj_set_size(right, ui.right_w, ui.root_h - 24);
+  lv_obj_set_pos(right, margin + ui.left_w + gap, 12);
+  lv_obj_set_layout(right, LV_LAYOUT_FLEX);
+  lv_obj_set_flex_flow(right, LV_FLEX_FLOW_COLUMN);
+  lv_obj_set_style_pad_row(right, 8, 0);
+  lv_obj_remove_flag(right, LV_OBJ_FLAG_CLICKABLE);
+  lv_obj_remove_flag(right, LV_OBJ_FLAG_SCROLLABLE);
+  ui.right = right;
+  ui.hist_title = new_label(right, g_text_font, 0xFFFFFF);
+  lv_label_set_text(ui.hist_title, "Історія змін");
+  ui.hist_empty = new_label(right, small, rgb565_to_rgb888(0x8410));
+  lv_obj_set_width(ui.hist_empty, ui.right_w);
+  lv_label_set_long_mode(ui.hist_empty, LV_LABEL_LONG_WRAP);
+  lv_label_set_text(ui.hist_empty, "");
+  ui.hist_list = lv_obj_create(right);
+  lv_obj_remove_style_all(ui.hist_list);
+  lv_obj_set_width(ui.hist_list, LV_PCT(100));
+  lv_obj_set_height(ui.hist_list, LV_SIZE_CONTENT);
+  lv_obj_set_layout(ui.hist_list, LV_LAYOUT_FLEX);
+  lv_obj_set_flex_flow(ui.hist_list, LV_FLEX_FLOW_COLUMN);
+  lv_obj_set_style_pad_row(ui.hist_list, 6, 0);
+  lv_obj_remove_flag(ui.hist_list, LV_OBJ_FLAG_CLICKABLE);
+  lv_obj_remove_flag(ui.hist_list, LV_OBJ_FLAG_SCROLLABLE);
+  for (int k = 0; k < panel_airmon::HISTORY_MAX; k++) {
+    lv_obj_t *row = lv_obj_create(ui.hist_list);
+    lv_obj_remove_style_all(row);
+    lv_obj_set_width(row, LV_PCT(100));
+    lv_obj_set_height(row, LV_SIZE_CONTENT);
+    lv_obj_set_style_border_side(row, LV_BORDER_SIDE_LEFT, 0);
+    lv_obj_set_style_border_width(row, 3, 0);
+    lv_obj_set_style_pad_left(row, 8, 0);
+    lv_obj_remove_flag(row, LV_OBJ_FLAG_CLICKABLE);
+    lv_obj_remove_flag(row, LV_OBJ_FLAG_SCROLLABLE);
+    lv_obj_t *lbl = new_label(row, small, 0xFFFFFF);
+    lv_obj_set_width(lbl, ui.right_w - 26);
+    lv_label_set_long_mode(lbl, LV_LABEL_LONG_WRAP);
+    ui.hist_rows.push_back(row);
+    ui.hist_texts.push_back(lbl);
+  }
+  lv_obj_add_flag(root, LV_OBJ_FLAG_HIDDEN);
+}
+
+inline std::string outage_period_column(const char *title, const uint8_t *slots, int n, int slot_minutes,
+                                        uint8_t kind, bool add_title) {
+  std::string out;
+  if (add_title) {
+    if (!out.empty()) out += "\n";
+    out += title;
+    out += "\n";
+  }
+  panel_airmon::Period ps[panel_airmon::MAX_SLOTS];
+  const int count = panel_airmon::compute_periods(slots, n, ps, panel_airmon::MAX_SLOTS);
+  bool any = false;
+  for (int k = 0; k < count; k++) {
+    if (ps[k].kind != kind) continue;
+    out += panel_airmon::slot_boundary_label(ps[k].start, slot_minutes) + "–" +
+           panel_airmon::slot_boundary_label(ps[k].end, slot_minutes) + " · " +
+           panel_airmon::period_hours_text(ps[k].start, ps[k].end, slot_minutes) + " год\n";
+    any = true;
+  }
+  if (add_title && !any) out += "—\n";
+  return out;
+}
+
+// The history API summary uses U+2192 ("→"), which is not in the Roboto
+// glyphset shipped with ESPHome; LVGL would draw a square. Use a plain arrow.
+inline std::string safe_history_summary(const char *src) {
+  std::string out = src != nullptr ? src : "";
+  static const std::string arrow = "→";
+  size_t pos = 0;
+  while ((pos = out.find(arrow, pos)) != std::string::npos) {
+    out.replace(pos, arrow.size(), "->");
+    pos += 2;
+  }
+  return out;
+}
+
+inline void outages_overlay_refresh() {
+  OutagesOverlay &ui = g_outages_overlay;
+  if (ui.root == nullptr || ui.bar_img == nullptr) return;
+  using namespace panel_airmon;
+  const Outages &o = g_outages;
+  const lv_font_t *small = small_font_or_text();
+  bool have_time = false;
+  struct tm t;
+  have_time = local_now(&t);
+  char now_time[8] = "";
+  if (have_time) snprintf(now_time, sizeof(now_time), "%02d:%02d", t.tm_hour, t.tm_min);
+
+  std::string sub = o.group;
+  const char *reg = panel_airmon::g_history.region_name[0] ? panel_airmon::g_history.region_name : o.region.c_str();
+  if (reg && *reg) sub += std::string(" · ") + reg;
+  if (!o.date.empty()) sub += " · " + o.date;
+  lv_label_set_text(ui.sub, sub.c_str());
+
+  bool has_att = o.valid && !o.attention.empty();
+  lv_obj_align(ui.title, LV_ALIGN_TOP_LEFT, 0, 0);
+  lv_obj_align(ui.sub, LV_ALIGN_TOP_LEFT, 0, 28);
+  int y = 50;
+  if (has_att) {
+    lv_label_set_text(ui.attention, ("Повідомлення ДТЕК: " + o.attention).c_str());
+    lv_obj_align(ui.attention, LV_ALIGN_TOP_LEFT, 0, y);
+    set_hidden(ui.attention, false);
+    y += 42;
+  } else {
+    set_hidden(ui.attention, true);
+  }
+
+  if (!o.valid) {
+    lv_label_set_text(ui.hours, configured() ? "Завантаження..." : "Не налаштовано");
+    lv_obj_set_style_text_color(ui.hours, lv_color_hex(rgb565_to_rgb888(0x8410)), 0);
+    lv_obj_align(ui.hours, LV_ALIGN_TOP_LEFT, 0, y);
+    set_hidden(ui.time, true);
+    lv_label_set_text(ui.next, "Графік відключень ще не завантажено");
+    lv_obj_set_style_text_color(ui.next, lv_color_hex(rgb565_to_rgb888(0x8410)), 0);
+    lv_obj_align(ui.next, LV_ALIGN_TOP_LEFT, 0, y + 30);
+    set_hidden(ui.next, false);
+    set_hidden(ui.bar_img, true);
+    set_hidden(ui.labels_box, true);
+    set_hidden(ui.periods_box, true);
+  } else {
+    lv_obj_set_style_text_color(ui.hours, lv_color_hex(0xFFFFFF), 0);
+    lv_label_set_text(ui.hours, ("Без світла: " + format_number(o.outage_hours) + " год").c_str());
+    lv_obj_align(ui.hours, LV_ALIGN_TOP_LEFT, 0, y);
+    if (have_time) {
+      lv_label_set_text(ui.time, now_time);
+      lv_obj_align(ui.time, LV_ALIGN_TOP_RIGHT, 0, y);
+      set_hidden(ui.time, false);
+    } else {
+      set_hidden(ui.time, true);
+    }
+    std::string next = "Світло є";
+    if (!o.next_start.empty()) {
+      next = (o.next_active ? "Зараз " : "Наступне ") + o.next_start;
+      if (!o.next_end.empty()) next += "–" + o.next_end;
+    }
+    lv_label_set_text(ui.next, next.c_str());
+    lv_obj_set_style_text_color(ui.next, lv_color_hex(rgb565_to_rgb888(o.next_active ? 0xFA69 : 0xFFFF)), 0);
+    lv_obj_align(ui.next, LV_ALIGN_TOP_LEFT, 0, y + 30);
+    set_hidden(ui.next, false);
+    const int bar_y = y + 62;
+    const int bar_h = 64;
+    const int img_h = bar_image_height(bar_h);
+    const int bw = ui.left_w;
+    const size_t bytes = static_cast<size_t>(bw) * img_h * 2;
+    if (ui.bar_buf == nullptr || ui.bar_alloc_w != bw || ui.bar_alloc_h != img_h) {
+      if (ui.bar_buf != nullptr) panel_map::pfree(ui.bar_buf);
+      ui.bar_buf = static_cast<uint16_t *>(panel_map::pmalloc(bytes));
+      ui.bar_alloc_w = bw;
+      ui.bar_alloc_h = img_h;
+      if (ui.bar_buf == nullptr) {
+        ESP_LOGE("panel_cards", "no PSRAM for outage detail bar");
+        set_hidden(ui.bar_img, true);
+      }
+    }
+    if (ui.bar_buf != nullptr) {
+      const int now_sec = have_time ? t.tm_hour * 3600 + t.tm_min * 60 + t.tm_sec : -1;
+      render_bar(ui.bar_buf, bw, bar_h, now_sec, o.tomorrow_n > 0);
+      memset(ui.bar_dsc, 0, sizeof(*ui.bar_dsc));
+      ui.bar_dsc->header.magic = LV_IMAGE_HEADER_MAGIC;
+      ui.bar_dsc->header.w = bw;
+      ui.bar_dsc->header.h = img_h;
+      ui.bar_dsc->header.cf = LV_COLOR_FORMAT_RGB565;
+      ui.bar_dsc->header.stride = bw * 2;
+      ui.bar_dsc->data = reinterpret_cast<const uint8_t *>(ui.bar_buf);
+      ui.bar_dsc->data_size = static_cast<uint32_t>(bytes);
+      lv_image_set_src(ui.bar_img, ui.bar_dsc);
+      lv_obj_set_size(ui.bar_img, bw, img_h);
+      lv_obj_align(ui.bar_img, LV_ALIGN_TOP_LEFT, 0, bar_y);
+      set_hidden(ui.bar_img, false);
+    }
+    const int labels_y = bar_y + img_h + 4;
+    const int n = o.today_n > 0 ? o.today_n : 24;
+    const int step = n >= 48 ? 12 : 6;
+    for (int k = 0; k < 5 && k < static_cast<int>(ui.labels.size()); k++) {
+      std::string label = k == 4 ? std::string("24:00") : slot_label(std::min(k * step, n - 1), o.slot_minutes);
+      lv_label_set_text(ui.labels[k], label.c_str());
+    }
+    lv_obj_align(ui.labels_box, LV_ALIGN_TOP_LEFT, 0, labels_y);
+    set_hidden(ui.labels_box, false);
+    const int per_y = labels_y + 26 + 10;
+    const int per_h = ui.root_h - 24 - per_y;
+    if (per_h >= 40) {
+      lv_obj_set_height(ui.periods_box, per_h);
+      lv_obj_align(ui.periods_box, LV_ALIGN_TOP_LEFT, 0, per_y);
+      std::string out_txt, on_txt;
+      out_txt += outage_period_column("Сьогодні · відключення", o.today, o.today_n, o.slot_minutes, ST_OUTAGE, true);
+      on_txt += outage_period_column("Сьогодні · світло", o.today, o.today_n, o.slot_minutes, ST_POWER, true);
+      if (o.tomorrow_n > 0) {
+        out_txt += "\n";
+        out_txt += outage_period_column("Завтра · відключення", o.tomorrow, o.tomorrow_n, o.slot_minutes, ST_OUTAGE, true);
+        on_txt += "\n";
+        on_txt += outage_period_column("Завтра · світло", o.tomorrow, o.tomorrow_n, o.slot_minutes, ST_POWER, true);
+      } else {
+        on_txt += "\nЗавтра · графік не опубліковано";
+      }
+      // trim trailing newline for tidy labels
+      while (!out_txt.empty() && out_txt.back() == '\n') out_txt.pop_back();
+      while (!on_txt.empty() && on_txt.back() == '\n') on_txt.pop_back();
+      lv_label_set_text(ui.pt_out, out_txt.c_str());
+      lv_label_set_text(ui.pt_on, on_txt.c_str());
+      set_hidden(ui.periods_box, false);
+    } else {
+      set_hidden(ui.periods_box, true);
+    }
+  }
+
+  // History rows
+  const bool hv = panel_airmon::g_history.valid;
+  if (!hv) {
+    lv_label_set_text(ui.hist_empty, panel_airmon::g_history.http != 0 ? "Історія змін недоступна"
+                                                                       : "Історія змін завантажується...");
+    set_hidden(ui.hist_empty, false);
+  } else if (panel_airmon::g_history.count == 0) {
+    lv_label_set_text(ui.hist_empty, "Історія змін порожня");
+    set_hidden(ui.hist_empty, false);
+  } else {
+    set_hidden(ui.hist_empty, true);
+  }
+  for (int k = 0; k < static_cast<int>(ui.hist_rows.size()); k++) {
+    lv_obj_t *row = ui.hist_rows[k];
+    lv_obj_t *lbl = ui.hist_texts[k];
+    if (!hv || k >= panel_airmon::g_history.count) {
+      set_hidden(row, true);
+      continue;
+    }
+    const panel_airmon::HistoryItem &it = panel_airmon::g_history.items[k];
+    uint16_t color = 0xFE40;
+    const char *kind = "змінено";
+    if (!strcmp(it.kind, "appeared")) { color = 0x4F2D; kind = "з'явився"; }
+    else if (!strcmp(it.kind, "removed")) { color = 0xFA69; kind = "зник"; }
+    lv_obj_set_style_border_color(row, lv_color_hex(rgb565_to_rgb888(color)), 0);
+    char meta[80];
+    time_t ts = parse_iso_epoch(it.changed_at);
+    if (ts > 0) {
+      struct tm lt;
+      localtime_r(&ts, &lt);
+      snprintf(meta, sizeof(meta), "%02d.%02d %02d:%02d · %s", lt.tm_mday, lt.tm_mon + 1, lt.tm_hour, lt.tm_min, kind);
+    } else {
+      snprintf(meta, sizeof(meta), "%s · %s", it.day[0] ? it.day : "—", kind);
+    }
+    std::string summary = safe_history_summary(it.summary);
+    if (summary.empty()) summary = "—";
+    std::string body = summary + "\n" + meta;
+    lv_label_set_text(lbl, body.c_str());
+    set_hidden(row, false);
+  }
+  (void) small;
+}
+
+inline void outages_overlay_open() {
+  if (g_outages_overlay.close_pending) outages_overlay_destroy();
+  outages_overlay_build();
+  g_outages_overlay.close_pending = false;
+  outages_overlay_refresh();
+  lv_obj_clear_flag(g_outages_overlay.root, LV_OBJ_FLAG_HIDDEN);
+  lv_obj_move_foreground(g_outages_overlay.root);
+  g_clicks_blocked_until = esphome::millis() + 250;
+}
+
+// ------------------------------------------- weather detail overlay
+
+inline void weather_overlay_destroy() {
+  WeatherOverlay &ui = g_weather_overlay;
+  if (ui.root != nullptr) lv_obj_delete(ui.root);
+  if (ui.cur_dsc != nullptr) delete ui.cur_dsc;
+  if (ui.cur_buf != nullptr) panel_map::pfree(ui.cur_buf);
+  if (ui.hour_dsc != nullptr) delete ui.hour_dsc;
+  if (ui.hour_buf != nullptr) panel_map::pfree(ui.hour_buf);
+  if (ui.day_dsc != nullptr) delete ui.day_dsc;
+  if (ui.day_buf != nullptr) panel_map::pfree(ui.day_buf);
+  if (ui.tmp_buf != nullptr) panel_map::pfree(ui.tmp_buf);
+  ui = WeatherOverlay{};
+}
+
+inline void weather_overlay_close_click(lv_event_t *e) {
+  if (g_weather_overlay.root != nullptr) lv_obj_add_flag(g_weather_overlay.root, LV_OBJ_FLAG_HIDDEN);
+  g_weather_overlay.close_pending = true;
+}
+
+inline void draw_weather_strip_icon(uint16_t *strip, int sw, int sh, int x, int y, int sz,
+                                    const std::string &icon, bool is_day, uint16_t *tmp) {
+  if (strip == nullptr || tmp == nullptr) return;
+  panel_wx::draw(tmp, sz, sz, icon, is_day, 0x0000);
+  for (int yy = 0; yy < sz && y + yy < sh; yy++)
+    for (int xx = 0; xx < sz && x + xx < sw; xx++)
+      strip[(y + yy) * sw + x + xx] = tmp[yy * sz + xx];
+}
+
+inline void weather_overlay_build() {
+  if (g_weather_overlay.root != nullptr) return;
+  WeatherOverlay &ui = g_weather_overlay;
+  ui.root_w = lv_obj_get_width(lv_screen_active());
+  ui.root_h = lv_obj_get_height(lv_screen_active()) - 100;
+  lv_obj_t *root = lv_obj_create(lv_layer_top());
+  lv_obj_remove_style_all(root);
+  lv_obj_set_size(root, ui.root_w, ui.root_h);
+  lv_obj_set_pos(root, 0, 50);
+  lv_obj_set_style_bg_color(root, lv_color_hex(0x000000), 0);
+  lv_obj_set_style_bg_opa(root, LV_OPA_COVER, 0);
+  lv_obj_remove_flag(root, LV_OBJ_FLAG_SCROLLABLE);
+  ui.root = root;
+  ui.close = make_overlay_close(root, weather_overlay_close_click);
+  const lv_font_t *small = small_font_or_text();
+  ui.title = new_label(root, g_text_font, 0x3BA7FF);
+  lv_label_set_text(ui.title, "Погода");
+  lv_obj_align(ui.title, LV_ALIGN_TOP_LEFT, 20, 10);
+  ui.sub = new_label(root, small, rgb565_to_rgb888(0x8410));
+  lv_obj_set_width(ui.sub, ui.root_w - 100);
+  lv_label_set_long_mode(ui.sub, LV_LABEL_LONG_DOT);
+  lv_obj_align(ui.sub, LV_ALIGN_TOP_LEFT, 20, 36);
+
+  ui.cur_img = lv_image_create(root);
+  lv_obj_remove_flag(ui.cur_img, LV_OBJ_FLAG_CLICKABLE);
+  ui.cur_dsc = new lv_image_dsc_t();
+  lv_obj_align(ui.cur_img, LV_ALIGN_TOP_LEFT, 20, 62);
+  const lv_font_t *big = g_weather_big_font != nullptr ? g_weather_big_font
+                           : (g_clock_date_large != nullptr ? g_clock_date_large : g_text_font);
+  ui.temp = new_label(root, big, 0xFFFFFF);
+  lv_obj_align(ui.temp, LV_ALIGN_TOP_LEFT, 104, 52);
+  ui.text = new_label(root, g_text_font, 0xFFFFFF);
+  lv_obj_align(ui.text, LV_ALIGN_TOP_LEFT, 222, 62);
+  ui.stats = new_label(root, small, rgb565_to_rgb888(0x8410));
+  lv_obj_set_width(ui.stats, ui.root_w - 250);
+  lv_label_set_long_mode(ui.stats, LV_LABEL_LONG_WRAP);
+  lv_obj_align(ui.stats, LV_ALIGN_TOP_LEFT, 222, 92);
+  ui.hours_title = new_label(root, small, rgb565_to_rgb888(0x8410));
+  lv_label_set_text(ui.hours_title, "Найближчі 12 годин");
+  lv_obj_align(ui.hours_title, LV_ALIGN_TOP_LEFT, 20, 146);
+  ui.hour_strip = lv_image_create(root);
+  lv_obj_remove_flag(ui.hour_strip, LV_OBJ_FLAG_CLICKABLE);
+  ui.hour_dsc = new lv_image_dsc_t();
+  const int span = ui.root_w - 40;
+  const int col_w = span / panel_airmon::HOURLY_MAX;
+  for (int k = 0; k < panel_airmon::HOURLY_MAX; k++) {
+    ui.hour_lbl[k] = new_label(root, small, 0xFFFFFF);
+    lv_obj_set_width(ui.hour_lbl[k], col_w - 4);
+    lv_label_set_long_mode(ui.hour_lbl[k], LV_LABEL_LONG_WRAP);
+    lv_obj_set_style_text_align(ui.hour_lbl[k], LV_TEXT_ALIGN_CENTER, 0);
+  }
+  ui.days_title = new_label(root, small, rgb565_to_rgb888(0x8410));
+  lv_label_set_text(ui.days_title, "Прогноз на 4 дні");
+  lv_obj_align(ui.days_title, LV_ALIGN_TOP_LEFT, 20, 256);
+  ui.day_strip = lv_image_create(root);
+  lv_obj_remove_flag(ui.day_strip, LV_OBJ_FLAG_CLICKABLE);
+  ui.day_dsc = new lv_image_dsc_t();
+  const int day_span = ui.root_w - 40;
+  const int day_w = day_span / panel_airmon::FORECAST_DAYS;
+  for (int k = 0; k < panel_airmon::FORECAST_DAYS; k++) {
+    ui.day_lbl[k] = new_label(root, small, 0xFFFFFF);
+    lv_obj_set_width(ui.day_lbl[k], day_w - 24);
+    lv_label_set_long_mode(ui.day_lbl[k], LV_LABEL_LONG_WRAP);
+    lv_obj_set_style_text_align(ui.day_lbl[k], LV_TEXT_ALIGN_CENTER, 0);
+  }
+  ui.foot = new_label(root, small, rgb565_to_rgb888(0x8410));
+  lv_obj_align(ui.foot, LV_ALIGN_BOTTOM_LEFT, 20, -12);
+  lv_obj_add_flag(root, LV_OBJ_FLAG_HIDDEN);
+}
+
+inline void weather_overlay_refresh() {
+  WeatherOverlay &ui = g_weather_overlay;
+  if (ui.root == nullptr) return;
+  using namespace panel_airmon;
+  const Weather &wx = g_weather;
+  const lv_font_t *small = small_font_or_text();
+  const int sw = ui.root_w;
+  const int span = sw - 40;
+  if (!wx.valid) {
+    lv_label_set_text(ui.sub, configured() ? "Завантаження..." : "Не налаштовано");
+    lv_obj_set_style_text_color(ui.text, lv_color_hex(rgb565_to_rgb888(0x8410)), 0);
+    lv_label_set_text(ui.text, "Немає даних погоди");
+    set_hidden(ui.text, false);
+    set_hidden(ui.cur_img, true);
+    set_hidden(ui.temp, true);
+    set_hidden(ui.stats, true);
+    set_hidden(ui.hours_title, true);
+    set_hidden(ui.hour_strip, true);
+    set_hidden(ui.days_title, true);
+    set_hidden(ui.day_strip, true);
+    set_hidden(ui.foot, true);
+    for (int k = 0; k < HOURLY_MAX; k++) set_hidden(ui.hour_lbl[k], true);
+    for (int k = 0; k < FORECAST_DAYS; k++) set_hidden(ui.day_lbl[k], true);
+    return;
+  }
+  std::string sub = wx.point_name.empty() ? std::string("Погода") : wx.point_name;
+  lv_label_set_text(ui.sub, sub.c_str());
+  set_weather_image(ui.cur_img, ui.cur_dsc, ui.cur_buf, ui.cur_alloc, 72, wx.icon, wx.is_day);
+  lv_obj_align(ui.cur_img, LV_ALIGN_TOP_LEFT, 20, 58);
+  set_hidden(ui.cur_img, false);
+  const lv_font_t *big = g_weather_big_font != nullptr ? g_weather_big_font
+                           : (g_clock_date_large != nullptr ? g_clock_date_large : g_text_font);
+  lv_obj_set_style_text_font(ui.temp, big, 0);
+  lv_obj_set_style_text_color(ui.temp, lv_color_hex(0xFFFFFF), 0);
+  lv_label_set_text(ui.temp, deg_text(wx.temp).c_str());
+  lv_obj_align(ui.temp, LV_ALIGN_TOP_LEFT, 104, 52);
+  set_hidden(ui.temp, false);
+  lv_obj_set_style_text_color(ui.text, lv_color_hex(0xFFFFFF), 0);
+  lv_label_set_text(ui.text, wx.text.c_str());
+  lv_obj_align(ui.text, LV_ALIGN_TOP_LEFT, 222, 62);
+  set_hidden(ui.text, false);
+  std::string stats = "Відчувається " + deg_text(wx.feels) + "   Вологість " +
+                      (wx.humidity >= 0 ? std::to_string(wx.humidity) + "%" : std::string("—")) + "   Вітер " +
+                      (std::isnan(wx.wind) ? std::string("—") : format_number(wx.wind)) + " м/с\nСхід " +
+                      (wx.sunrise.empty() ? std::string("—") : wx.sunrise) + "   Захід " +
+                      (wx.sunset.empty() ? std::string("—") : wx.sunset);
+  lv_obj_set_style_text_color(ui.stats, lv_color_hex(rgb565_to_rgb888(0x8410)), 0);
+  lv_label_set_text(ui.stats, stats.c_str());
+  lv_obj_align(ui.stats, LV_ALIGN_TOP_LEFT, 222, 92);
+  set_hidden(ui.stats, false);
+  lv_obj_align(ui.hours_title, LV_ALIGN_TOP_LEFT, 20, 146);
+  set_hidden(ui.hours_title, false);
+
+  // One PSRAM strip with all hourly icons (saves 11 LVGL image widgets/dscs).
+  if (ui.tmp_buf == nullptr) {
+    ui.tmp_buf = static_cast<uint16_t *>(panel_map::pmalloc(sizeof(uint16_t) * 40 * 40));
+    ui.tmp_sz = 40 * 40;
+  }
+  const int hsz = 26;
+  if (ui.hour_buf == nullptr || ui.hour_w != span || ui.hour_h != hsz) {
+    if (ui.hour_buf != nullptr) panel_map::pfree(ui.hour_buf);
+    ui.hour_buf = static_cast<uint16_t *>(panel_map::pmalloc(static_cast<size_t>(span) * hsz * 2));
+    ui.hour_w = span;
+    ui.hour_h = hsz;
+  }
+  const int col_w = span / HOURLY_MAX;
+  if (ui.hour_buf != nullptr && ui.tmp_buf != nullptr) {
+    memset(ui.hour_buf, 0, static_cast<size_t>(span) * hsz * 2);
+    for (int k = 0; k < wx.nhours && k < HOURLY_MAX; k++) {
+      const Hour &h = wx.hours[k];
+      const int ix = k * col_w + (col_w - hsz) / 2;
+      draw_weather_strip_icon(ui.hour_buf, span, hsz, ix, 0, hsz, h.icon, h.is_day, ui.tmp_buf);
+    }
+    memset(ui.hour_dsc, 0, sizeof(*ui.hour_dsc));
+    ui.hour_dsc->header.magic = LV_IMAGE_HEADER_MAGIC;
+    ui.hour_dsc->header.w = span;
+    ui.hour_dsc->header.h = hsz;
+    ui.hour_dsc->header.cf = LV_COLOR_FORMAT_RGB565;
+    ui.hour_dsc->header.stride = span * 2;
+    ui.hour_dsc->data = reinterpret_cast<const uint8_t *>(ui.hour_buf);
+    ui.hour_dsc->data_size = static_cast<uint32_t>(span * hsz * 2);
+    lv_image_set_src(ui.hour_strip, ui.hour_dsc);
+    lv_obj_set_size(ui.hour_strip, span, hsz);
+    lv_obj_align(ui.hour_strip, LV_ALIGN_TOP_LEFT, 20, 163);
+    set_hidden(ui.hour_strip, false);
+  } else {
+    set_hidden(ui.hour_strip, true);
+  }
+  for (int k = 0; k < HOURLY_MAX; k++) {
+    if (k >= wx.nhours) {
+      set_hidden(ui.hour_lbl[k], true);
+      continue;
+    }
+    const Hour &h = wx.hours[k];
+    std::string lbl = h.time + "\n" + deg_text(h.temp) + "\n" + (h.pop >= 0 ? std::to_string(h.pop) + "%" : "—");
+    lv_label_set_text(ui.hour_lbl[k], lbl.c_str());
+    lv_obj_align(ui.hour_lbl[k], LV_ALIGN_TOP_MID, (k * col_w + col_w / 2) + 20 - sw / 2, 192);
+    set_hidden(ui.hour_lbl[k], false);
+  }
+  lv_obj_align(ui.days_title, LV_ALIGN_TOP_LEFT, 20, 256);
+  set_hidden(ui.days_title, false);
+  const int dsz = 34;
+  if (ui.day_buf == nullptr || ui.day_w != span || ui.day_h != dsz) {
+    if (ui.day_buf != nullptr) panel_map::pfree(ui.day_buf);
+    ui.day_buf = static_cast<uint16_t *>(panel_map::pmalloc(static_cast<size_t>(span) * dsz * 2));
+    ui.day_w = span;
+    ui.day_h = dsz;
+  }
+  const int day_w = span / FORECAST_DAYS;
+  if (ui.day_buf != nullptr && ui.tmp_buf != nullptr) {
+    memset(ui.day_buf, 0, static_cast<size_t>(span) * dsz * 2);
+    for (int k = 0; k < wx.ndays && k < FORECAST_DAYS; k++) {
+      const int ix = k * day_w + (day_w - dsz) / 2;
+      draw_weather_strip_icon(ui.day_buf, span, dsz, ix, 0, dsz, wx.days[k].icon, true, ui.tmp_buf);
+    }
+    memset(ui.day_dsc, 0, sizeof(*ui.day_dsc));
+    ui.day_dsc->header.magic = LV_IMAGE_HEADER_MAGIC;
+    ui.day_dsc->header.w = span;
+    ui.day_dsc->header.h = dsz;
+    ui.day_dsc->header.cf = LV_COLOR_FORMAT_RGB565;
+    ui.day_dsc->header.stride = span * 2;
+    ui.day_dsc->data = reinterpret_cast<const uint8_t *>(ui.day_buf);
+    ui.day_dsc->data_size = static_cast<uint32_t>(span * dsz * 2);
+    lv_image_set_src(ui.day_strip, ui.day_dsc);
+    lv_obj_set_size(ui.day_strip, span, dsz);
+    lv_obj_align(ui.day_strip, LV_ALIGN_TOP_LEFT, 20, 280);
+    set_hidden(ui.day_strip, false);
+  } else {
+    set_hidden(ui.day_strip, true);
+  }
+  for (int k = 0; k < FORECAST_DAYS; k++) {
+    if (k >= wx.ndays) {
+      set_hidden(ui.day_lbl[k], true);
+      continue;
+    }
+    const Day &d = wx.days[k];
+    std::string lbl = d.label + "\n" + deg_text(d.tmax) + " / " + deg_text(d.tmin) + "\n" + d.text;
+    if (d.pop >= 0) lbl += "\nопади " + std::to_string(d.pop) + "%";
+    lv_label_set_text(ui.day_lbl[k], lbl.c_str());
+    lv_obj_align(ui.day_lbl[k], LV_ALIGN_TOP_MID, (k * day_w + day_w / 2) + 20 - sw / 2, 318);
+    set_hidden(ui.day_lbl[k], false);
+  }
+  lv_label_set_text(ui.foot, ("Оновлено " + age_text(true, wx.fetched_ms) + " · Open-Meteo (CC BY 4.0)").c_str());
+  lv_obj_align(ui.foot, LV_ALIGN_BOTTOM_LEFT, 20, -12);
+  set_hidden(ui.foot, false);
+  (void) small;
+}
+
+inline void weather_overlay_open() {
+  if (g_weather_overlay.close_pending) weather_overlay_destroy();
+  weather_overlay_build();
+  g_weather_overlay.close_pending = false;
+  weather_overlay_refresh();
+  lv_obj_clear_flag(g_weather_overlay.root, LV_OBJ_FLAG_HIDDEN);
+  lv_obj_move_foreground(g_weather_overlay.root);
   g_clicks_blocked_until = esphome::millis() + 250;
 }
 
@@ -878,14 +1741,60 @@ inline void render_lines(int i, const std::vector<LineSpec> &lines, lv_obj_t *an
   }
 }
 
-// Outage bar of the card's content width x h; a tick at the current slot.
-inline void render_bar_image(int i, int bw, int bh, int now_slot) {
+inline void hide_outage_ui(int i) {
+  Widgets &w = g_widgets[i];
+  set_hidden(w.out_title, true);
+  set_hidden(w.out_hours, true);
+  set_hidden(w.out_time, true);
+  set_hidden(w.out_next, true);
+  set_hidden(w.out_upd, true);
+  set_hidden(w.out_labels_box, true);
+  set_hidden(w.bar_img, true);
+}
+
+inline void ensure_outage_ui(int i) {
+  Widgets &w = g_widgets[i];
+  if (w.out_title != nullptr) return;
+  const lv_font_t *font = small_font_or_text();
+  w.out_title = new_label(w.card, font, rgb565_to_rgb888(0x8410));
+  lv_obj_set_width(w.out_title, lv_pct(100));
+  lv_label_set_long_mode(w.out_title, LV_LABEL_LONG_DOT);
+  w.out_hours = new_label(w.card, font, 0xFFFFFF);
+  lv_label_set_long_mode(w.out_hours, LV_LABEL_LONG_DOT);
+  w.out_time = new_label(w.card, font, rgb565_to_rgb888(0xFE40));
+  w.out_next = new_label(w.card, font, 0xFFFFFF);
+  lv_obj_set_width(w.out_next, lv_pct(100));
+  lv_label_set_long_mode(w.out_next, LV_LABEL_LONG_DOT);
+  w.out_upd = new_label(w.card, font, rgb565_to_rgb888(0x8410));
+  lv_obj_set_width(w.out_upd, lv_pct(100));
+  lv_label_set_long_mode(w.out_upd, LV_LABEL_LONG_DOT);
+  w.out_labels_box = lv_obj_create(w.card);
+  lv_obj_remove_style_all(w.out_labels_box);
+  lv_obj_set_width(w.out_labels_box, lv_pct(100));
+  lv_obj_set_height(w.out_labels_box, LV_SIZE_CONTENT);
+  lv_obj_set_layout(w.out_labels_box, LV_LAYOUT_FLEX);
+  lv_obj_set_flex_flow(w.out_labels_box, LV_FLEX_FLOW_ROW);
+  lv_obj_set_flex_align(w.out_labels_box, LV_FLEX_ALIGN_SPACE_BETWEEN, LV_FLEX_ALIGN_CENTER,
+                        LV_FLEX_ALIGN_CENTER);
+  lv_obj_remove_flag(w.out_labels_box, LV_OBJ_FLAG_CLICKABLE);
+  lv_obj_remove_flag(w.out_labels_box, LV_OBJ_FLAG_SCROLLABLE);
+  for (int k = 0; k < 5; k++) {
+    lv_obj_t *label = new_label(w.out_labels_box, font, rgb565_to_rgb888(0x8410));
+    lv_label_set_text(label, "");
+    w.out_labels.push_back(label);
+  }
+}
+
+// Prospector-style outage bar image: thick today bar, thin tomorrow strip,
+// yellow triangle at the current time. now_sec < 0 hides the triangle.
+inline void render_bar_image(int i, int bw, int bar_h, int now_sec, bool has_tomorrow) {
   Widgets &w = g_widgets[i];
   if (w.bar_img == nullptr) {
     w.bar_img = lv_image_create(w.card);
     lv_obj_remove_flag(w.bar_img, LV_OBJ_FLAG_CLICKABLE);
     w.bar_dsc = new lv_image_dsc_t();
   }
+  const int bh = panel_airmon::bar_image_height(bar_h);
   const size_t bytes = (size_t) bw * bh * 2;
   if (w.bar_buf == nullptr || w.bar_alloc_w != bw || w.bar_alloc_h != bh) {
     if (w.bar_buf != nullptr) panel_map::pfree(w.bar_buf);
@@ -898,7 +1807,7 @@ inline void render_bar_image(int i, int bw, int bh, int now_slot) {
       return;
     }
   }
-  panel_airmon::render_bar(w.bar_buf, bw, bh, now_slot);
+  panel_airmon::render_bar(w.bar_buf, bw, bar_h, now_sec, has_tomorrow);
   memset(w.bar_dsc, 0, sizeof(lv_image_dsc_t));
   w.bar_dsc->header.magic = LV_IMAGE_HEADER_MAGIC;
   w.bar_dsc->header.w = bw;
@@ -909,8 +1818,204 @@ inline void render_bar_image(int i, int bw, int bh, int now_slot) {
   w.bar_dsc->data_size = bytes;
   lv_image_set_src(w.bar_img, w.bar_dsc);
   lv_obj_set_size(w.bar_img, bw, bh);
-  lv_obj_align(w.bar_img, LV_ALIGN_TOP_LEFT, 0, 0);
   set_hidden(w.bar_img, false);
+}
+
+inline void hide_map_card_ui(int i) {
+  Widgets &w = g_widgets[i];
+  set_hidden(w.map_legend, true);
+  set_hidden(w.map_home, true);
+}
+
+inline void ensure_map_card_ui(int i, const lv_font_t *font) {
+  Widgets &w = g_widgets[i];
+  if (w.map_legend == nullptr) w.map_legend = build_legend(w.card, font);
+  if (w.map_home == nullptr) w.map_home = build_home_box(w.card, w.map_home_name, w.map_home_level, w.map_home_dot, font);
+}
+
+inline void hide_weather_ui(int i) {
+  Widgets &w = g_widgets[i];
+  if (w.wx == nullptr) return;
+  WeatherCardUi &u = *w.wx;
+  set_hidden(u.icon_img, true);
+  set_hidden(u.temp, true);
+  set_hidden(u.text, true);
+  set_hidden(u.det, true);
+  set_hidden(u.div, true);
+  set_hidden(u.upd, true);
+  for (int k = 0; k < 3; k++) {
+    set_hidden(u.day_icon[k], true);
+    set_hidden(u.day_label[k], true);
+    set_hidden(u.day_temp[k], true);
+  }
+}
+
+inline void set_weather_image(lv_obj_t *img, lv_image_dsc_t *dsc, uint16_t *&buf, int &alloc, int sz,
+                              const std::string &icon, bool is_day) {
+  if (img == nullptr || dsc == nullptr) return;
+  const int px = sz * sz;
+  if (buf == nullptr || alloc != px) {
+    if (buf != nullptr) panel_map::pfree(buf);
+    buf = static_cast<uint16_t *>(panel_map::pmalloc(sizeof(uint16_t) * px));
+    alloc = px;
+    if (buf == nullptr) {
+      ESP_LOGE("panel_cards", "no PSRAM for a %dx%d weather icon", sz, sz);
+      return;
+    }
+  }
+  panel_wx::draw(buf, sz, sz, icon, is_day, 0x0000);
+  memset(dsc, 0, sizeof(*dsc));
+  dsc->header.magic = LV_IMAGE_HEADER_MAGIC;
+  dsc->header.w = sz;
+  dsc->header.h = sz;
+  dsc->header.cf = LV_COLOR_FORMAT_RGB565;
+  dsc->header.stride = sz * 2;
+  dsc->data = reinterpret_cast<const uint8_t *>(buf);
+  dsc->data_size = static_cast<uint32_t>(px * 2);
+  lv_image_set_src(img, dsc);
+  lv_obj_set_size(img, sz, sz);
+}
+
+inline void ensure_weather_ui(int i) {
+  Widgets &w = g_widgets[i];
+  if (w.wx != nullptr) return;
+  w.wx = new WeatherCardUi();
+  WeatherCardUi &u = *w.wx;
+  const lv_font_t *small = small_font_or_text();
+  u.icon_img = lv_image_create(w.card);
+  lv_obj_remove_flag(u.icon_img, LV_OBJ_FLAG_CLICKABLE);
+  u.icon_dsc = new lv_image_dsc_t();
+  u.temp = new_label(w.card, g_weather_big_font != nullptr ? g_weather_big_font : g_text_font, 0xFFFFFF);
+  u.text = new_label(w.card, g_text_font, 0xFFFFFF);
+  lv_obj_set_width(u.text, lv_pct(100));
+  lv_label_set_long_mode(u.text, LV_LABEL_LONG_DOT);
+  u.det = new_label(w.card, small, rgb565_to_rgb888(0x8410));
+  lv_obj_set_width(u.det, lv_pct(100));
+  lv_label_set_long_mode(u.det, LV_LABEL_LONG_DOT);
+  u.div = new_box(w.card, 0x4208, 100, 1, 0);
+  u.upd = new_label(w.card, small, rgb565_to_rgb888(0x8410));
+  lv_obj_set_width(u.upd, lv_pct(100));
+  lv_label_set_long_mode(u.upd, LV_LABEL_LONG_DOT);
+  for (int k = 0; k < 3; k++) {
+    u.day_icon[k] = lv_image_create(w.card);
+    lv_obj_remove_flag(u.day_icon[k], LV_OBJ_FLAG_CLICKABLE);
+    u.day_dsc[k] = new lv_image_dsc_t();
+    u.day_label[k] = new_label(w.card, g_text_font, 0xFFFFFF);
+    u.day_temp[k] = new_label(w.card, small, rgb565_to_rgb888(0x8410));
+  }
+}
+
+inline void render_weather_card(int i) {
+  using namespace panel_airmon;
+  Widgets &w = g_widgets[i];
+  ensure_weather_ui(i);
+  WeatherCardUi &u = *w.wx;
+  lv_label_set_text(w.label, "");
+  lv_label_set_text(w.icon, "");
+  lv_label_set_text(w.value, "");
+  const lv_style_selector_t sel = LV_PART_MAIN | LV_STATE_DEFAULT;
+  lv_obj_set_style_bg_color(w.card, lv_color_hex(0x000000), sel);
+  lv_obj_set_style_border_color(w.card, lv_color_hex(0x1A1D23), sel);
+  lv_obj_update_layout(w.card);
+  const int cw = lv_obj_get_content_width(w.card), ch = lv_obj_get_content_height(w.card);
+  if (cw <= 0 || ch <= 0) return;
+  const Weather &wx = g_weather;
+  const lv_font_t *small = small_font_or_text();
+  if (!wx.valid) {
+    lv_obj_set_style_text_font(u.text, g_text_font, 0);
+    lv_label_set_text(u.text, configured() ? "Завантаження..." : "Не налаштовано");
+    lv_obj_set_style_text_color(u.text, lv_color_hex(rgb565_to_rgb888(0x8410)), 0);
+    lv_obj_align(u.text, LV_ALIGN_TOP_LEFT, 0, 0);
+    set_hidden(u.text, false);
+    return;
+  }
+  const bool large = cw >= 300 && ch >= 230;
+  if (!large) {
+    const int isz = std::max(28, std::min(44, ch / 2));
+    set_weather_image(u.icon_img, u.icon_dsc, u.icon_buf, u.icon_alloc, isz, wx.icon, wx.is_day);
+    lv_obj_align(u.icon_img, LV_ALIGN_TOP_LEFT, 0, 0);
+    set_hidden(u.icon_img, false);
+    const lv_font_t *tf = g_clock_date_large != nullptr ? g_clock_date_large : g_text_font;
+    lv_obj_set_style_text_font(u.temp, tf, 0);
+    lv_label_set_text(u.temp, deg_text(wx.temp).c_str());
+    lv_obj_align(u.temp, LV_ALIGN_TOP_RIGHT, 0, -4);
+    set_hidden(u.temp, false);
+    lv_obj_set_style_text_font(u.text, g_text_font, 0);
+    lv_obj_set_style_text_color(u.text, lv_color_hex(0xFFFFFF), 0);
+    lv_label_set_text(u.text, wx.text.c_str());
+    lv_obj_align(u.text, LV_ALIGN_TOP_LEFT, 0, isz + 2);
+    set_hidden(u.text, false);
+    lv_obj_set_style_text_font(u.det, small, 0);
+    std::string det = "Відчувається " + deg_text(wx.feels) + " · " +
+                      (wx.humidity >= 0 ? std::to_string(wx.humidity) + "%" : std::string("—")) + " · " +
+                      (std::isnan(wx.wind) ? std::string("—") : format_number(wx.wind)) + " м/с";
+    lv_label_set_text(u.det, det.c_str());
+    lv_obj_align(u.det, LV_ALIGN_TOP_LEFT, 0, isz + 26);
+    set_hidden(u.det, ch >= isz + 44);
+    return;
+  }
+  const int icon_sz = ch >= 360 ? 88 : 64;
+  set_weather_image(u.icon_img, u.icon_dsc, u.icon_buf, u.icon_alloc, icon_sz, wx.icon, wx.is_day);
+  lv_obj_align(u.icon_img, LV_ALIGN_TOP_LEFT, 0, 0);
+  set_hidden(u.icon_img, false);
+  const lv_font_t *big = g_weather_big_font != nullptr ? g_weather_big_font
+                           : (g_clock_date_large != nullptr ? g_clock_date_large : g_text_font);
+  lv_obj_set_style_text_font(u.temp, big, 0);
+  lv_label_set_text(u.temp, deg_text(wx.temp).c_str());
+  lv_obj_align(u.temp, LV_ALIGN_TOP_RIGHT, 0, -6);
+  set_hidden(u.temp, false);
+  const int lh22 = g_text_font != nullptr ? lv_font_get_line_height(g_text_font) : 26;
+  const int lh14 = small != nullptr ? lv_font_get_line_height(small) : 18;
+  int y = icon_sz + 4;
+  lv_obj_set_style_text_font(u.text, g_text_font, 0);
+  lv_obj_set_style_text_color(u.text, lv_color_hex(0xFFFFFF), 0);
+  lv_label_set_text(u.text, wx.text.c_str());
+  lv_obj_align(u.text, LV_ALIGN_TOP_LEFT, 0, y);
+  set_hidden(u.text, false);
+  y += lh22 + 2;
+  std::string det = "Відчувається " + deg_text(wx.feels) + " · " +
+                    (wx.humidity >= 0 ? std::to_string(wx.humidity) + "%" : std::string("—")) + " · " +
+                    (std::isnan(wx.wind) ? std::string("—") : format_number(wx.wind)) + " м/с";
+  lv_obj_set_style_text_color(u.det, lv_color_hex(rgb565_to_rgb888(0x8410)), 0);
+  lv_label_set_text(u.det, det.c_str());
+  lv_obj_align(u.det, LV_ALIGN_TOP_LEFT, 0, y);
+  set_hidden(u.det, false);
+  y += lh14 + 8;
+  lv_obj_set_size(u.div, cw, 1);
+  lv_obj_align(u.div, LV_ALIGN_TOP_LEFT, 0, y);
+  set_hidden(u.div, false);
+  y += 10;
+  const int dsz = ch >= 360 ? 40 : 32;
+  for (int k = 0; k < 3; k++) {
+    const int d = k + 1;
+    if (d >= wx.ndays) {
+      set_hidden(u.day_icon[k], true);
+      set_hidden(u.day_label[k], true);
+      set_hidden(u.day_temp[k], true);
+      continue;
+    }
+    const Day &day = wx.days[d];
+    set_weather_image(u.day_icon[k], u.day_dsc[k], u.day_buf[k], u.day_alloc, dsz, day.icon, true);
+    lv_obj_align(u.day_icon[k], LV_ALIGN_TOP_MID, (k - 1) * cw / 3, y);
+    set_hidden(u.day_icon[k], false);
+    lv_obj_set_style_text_font(u.day_label[k], g_text_font, 0);
+    lv_obj_set_style_text_color(u.day_label[k], lv_color_hex(0xFFFFFF), 0);
+    lv_label_set_text(u.day_label[k], day.label.c_str());
+    lv_obj_align(u.day_label[k], LV_ALIGN_TOP_MID, (k - 1) * cw / 3, y + dsz + 2);
+    set_hidden(u.day_label[k], false);
+    lv_obj_set_style_text_font(u.day_temp[k], small, 0);
+    lv_obj_set_style_text_color(u.day_temp[k], lv_color_hex(rgb565_to_rgb888(0x8410)), 0);
+    std::string temps = deg_text(day.tmax) + " " + deg_text(day.tmin);
+    lv_label_set_text(u.day_temp[k], temps.c_str());
+    lv_obj_align(u.day_temp[k], LV_ALIGN_TOP_MID, (k - 1) * cw / 3, y + dsz + 2 + lh22);
+    set_hidden(u.day_temp[k], false);
+  }
+  lv_obj_set_style_text_font(u.upd, small, 0);
+  lv_obj_set_style_text_color(u.upd, lv_color_hex(rgb565_to_rgb888(0x8410)), 0);
+  std::string upd = "Погода · оновлено " + age_text(true, wx.fetched_ms) + " · Open-Meteo";
+  lv_label_set_text(u.upd, upd.c_str());
+  lv_obj_align(u.upd, LV_ALIGN_BOTTOM_LEFT, 0, 0);
+  set_hidden(u.upd, false);
 }
 
 inline void render_airmon(int i) {
@@ -920,6 +2025,7 @@ inline void render_airmon(int i) {
   lv_label_set_text(w.label, airmon_title(c).c_str());
   lv_label_set_text(w.value, "");
   lv_label_set_text(w.icon, "");
+  hide_outage_ui(i);
   set_hidden(w.bar_img, true);
   set_hidden(w.box, true);
   set_state(w.card, LV_STATE_CHECKED, false);
@@ -933,69 +2039,159 @@ inline void render_airmon(int i) {
   }
 
   if (c.type == "weather") {
-    if (!g_weather.valid) {
-      render_lines(i, {{small, "Немає даних", gray}}, nullptr);
-      return;
-    }
-    const Weather &wx = g_weather;
-    const lv_font_t *big = g_clock_date_large != nullptr ? g_clock_date_large : g_text_font;
-    if (const char *glyph = weather_glyph(wx.icon, wx.is_day)) lv_label_set_text(w.icon, glyph);
-    std::vector<LineSpec> lines = {
-        {big, deg_text(wx.temp), white},
-        {small, wx.text + " · відчувається " + deg_text(wx.feels), gray},
-        {small, "Вологість " + std::to_string(wx.humidity) + "% · вітер " + format_number(wx.wind) + " м/с", gray},
-    };
-    if (c.size >= 3) {
-      for (int d = 0; d < wx.ndays; d++) {
-        const Day &day = wx.days[d];
-        std::string text = day.label + "  " + deg_text(day.tmin) + " / " + deg_text(day.tmax);
-        if (day.pop >= 0) text += "  " + std::to_string(day.pop) + "%";
-        lines.push_back({small, text, white});
-      }
-    }
-    render_lines(i, lines, nullptr);
+    render_weather_card(i);
     return;
   }
 
   if (c.type == "outages") {
+    // Prospector display's outage page, laid out inside the card: group/region,
+    // "Без світла: X год" + current time, today bar with a tomorrow strip,
+    // 00–24 labels, next-window line and the "Оновлено …" freshness line.
+    lv_label_set_text(w.label, "");
+    lv_label_set_text(w.icon, "");
+    lv_label_set_text(w.value, "");
     if (!g_outages.valid) {
-      render_lines(i, {{small, "Немає даних", gray}}, nullptr);
+      std::vector<LineSpec> lines = {
+          {small, configured() ? "Завантаження..." : "Не налаштовано", rgb565_to_rgb888(0x8410)},
+      };
+      if (configured() && g_outages.http != 0)
+        lines.push_back({small, "HTTP " + std::to_string(g_outages.http), rgb565_to_rgb888(0x8410)});
+      render_lines(i, lines, nullptr);
       return;
     }
-    const Outages &o = g_outages;
+    ensure_outage_ui(i);
+    lv_obj_set_style_bg_color(w.card, lv_color_hex(0x000000), LV_PART_MAIN | LV_STATE_DEFAULT);
+    lv_obj_set_style_border_color(w.card, lv_color_hex(0x1A1D23), LV_PART_MAIN | LV_STATE_DEFAULT);
     lv_obj_update_layout(w.card);
     const int cw = lv_obj_get_content_width(w.card), ch = lv_obj_get_content_height(w.card);
-    int now_slot = -1;
+    if (cw <= 0 || ch <= 0) return;
+    const Outages &o = g_outages;
+    // On a 2x2 card the page is closest to the Prospector display's 320x240
+    // screen scaled up: use Roboto 22 like the other big cards. Compact cards
+    // use Roboto 14 so all key lines still fit.
+    const bool large = cw >= 360 && ch >= 170;
+    const lv_font_t *font = (large && g_text_font != nullptr) ? g_text_font : small_font_or_text();
+    if (font == nullptr) font = g_text_font;
+    lv_obj_set_style_text_font(w.out_title, font, 0);
+    lv_obj_set_style_text_font(w.out_hours, font, 0);
+    lv_obj_set_style_text_font(w.out_time, font, 0);
+    lv_obj_set_style_text_font(w.out_next, font, 0);
+    lv_obj_set_style_text_font(w.out_upd, font, 0);
+    for (lv_obj_t *label : w.out_labels) lv_obj_set_style_text_font(label, font, 0);
+    const int lh = font != nullptr ? lv_font_get_line_height(font) : 16;
+
     struct tm t;
-    if (local_now(&t)) now_slot = (t.tm_hour * 60 + t.tm_min) / o.slot_minutes;
-    if (cw > 0) {
-      int bh = std::max(14, std::min(60, ch / 3));
-      render_bar_image(i, cw, bh, now_slot);
+    const bool have_time = local_now(&t);
+    const int now_sec = have_time ? t.tm_hour * 3600 + t.tm_min * 60 + t.tm_sec : -1;
+    bool show_title = ch >= 115 && cw >= 180;
+    bool show_next = ch >= 100;
+    bool show_labels = ch >= 190;
+    bool show_upd = ch >= 205;
+    const bool show_time = cw >= 280;
+
+    int y = 0;
+    const int y_title = y;
+    if (show_title) {
+      std::string title = o.group;
+      if (!o.region.empty()) title += " · " + o.region;
+      lv_label_set_text(w.out_title, title.c_str());
+      y += lh + 2;
     }
-    // what is happening now
-    std::string now_text = "Зараз: невідомо";
-    uint32_t now_color = gray;
-    if (now_slot >= 0 && now_slot < o.today_n) {
-      const uint8_t st = o.today[now_slot];
-      if (st == ST_OUTAGE) {
-        now_text = "Зараз світла немає";
-        now_color = 0xFF6B6B;
-      } else if (st == ST_POWER) {
-        now_text = "Зараз світло є";
-        now_color = 0x7CFC7C;
-      }
-    }
-    std::string next_text;
-    if (o.next_active) next_text = "Відключення до " + o.next_end;
-    else if (!o.next_start.empty()) next_text = "Наступне: " + o.next_start + "–" + o.next_end;
-    else next_text = "Найближчим часом не заплановано";
-    std::vector<LineSpec> lines = {
-        {g_text_font, now_text, now_color},
-        {small, next_text, gray},
-        {small, "Сьогодні без світла " + format_number(o.outage_hours) + " год", gray},
+    const int y_hours = y;
+    y += lh + 6;
+    const int bar_y = y;
+    auto total_extra = [&]() {
+      int used = panel_airmon::BAR_MARKER_H + panel_airmon::BAR_TOMORROW_GAP + panel_airmon::BAR_TOMORROW_H + 4;
+      if (show_labels) used += lh + 4;
+      if (show_next) used += lh + 4;
+      if (show_upd) used += lh;
+      return used;
     };
-    if (o.tomorrow_n > 0) lines.push_back({small, "Завтра: графік опубліковано", gray});
-    render_lines(i, lines, cw > 0 ? w.bar_img : nullptr);
+    while (bar_y + 16 + total_extra() > ch && show_upd) show_upd = false;
+    while (bar_y + 16 + total_extra() > ch && show_labels) show_labels = false;
+    while (bar_y + 16 + total_extra() > ch && show_next) show_next = false;
+    const int max_bar = large ? std::min(110, std::max(24, ch * 70 / 240)) : 70;
+    const int bar_h = std::max(16, std::min(max_bar, ch - bar_y - total_extra()));
+    const int total_used = bar_y + bar_h + total_extra();
+    const int shift = total_used < ch ? (ch - total_used) / 2 : 0;
+
+    if (show_title) {
+      lv_obj_align(w.out_title, LV_ALIGN_TOP_LEFT, 0, y_title + shift);
+      set_hidden(w.out_title, false);
+    } else {
+      set_hidden(w.out_title, true);
+    }
+    lv_label_set_text(w.out_hours, ("Без світла: " + format_number(o.outage_hours) + " год").c_str());
+    lv_obj_set_width(w.out_hours, show_time ? std::max(40, cw - 60) : cw);
+    lv_obj_align(w.out_hours, LV_ALIGN_TOP_LEFT, 0, y_hours + shift);
+    set_hidden(w.out_hours, false);
+    if (show_time && have_time) {
+      char tb[8];
+      snprintf(tb, sizeof(tb), "%02d:%02d", t.tm_hour, t.tm_min);
+      lv_label_set_text(w.out_time, tb);
+      lv_obj_align(w.out_time, LV_ALIGN_TOP_RIGHT, 0, y_hours + shift);
+      set_hidden(w.out_time, false);
+    } else {
+      set_hidden(w.out_time, true);
+    }
+    render_bar_image(i, cw, bar_h, now_sec, o.tomorrow_n > 0);
+    lv_obj_align(w.bar_img, LV_ALIGN_TOP_LEFT, 0, bar_y + shift);
+    int y_after = bar_y + shift + panel_airmon::bar_image_height(bar_h) + 4;
+
+    if (show_labels) {
+      const int n = o.today_n > 0 ? o.today_n : 24;
+      const int step = n >= 48 ? 12 : 6;
+      for (int k = 0; k < 5 && k < (int) w.out_labels.size(); k++) {
+        std::string label = k == 4 ? std::string("24:00")
+                                   : panel_airmon::slot_label(std::min(k * step, n - 1), o.slot_minutes);
+        lv_label_set_text(w.out_labels[k], label.c_str());
+      }
+      lv_obj_align(w.out_labels_box, LV_ALIGN_TOP_LEFT, 0, y_after);
+      set_hidden(w.out_labels_box, false);
+      y_after += lh + 4;
+    } else {
+      set_hidden(w.out_labels_box, true);
+    }
+
+    if (show_next) {
+      std::string next = "Світло є";
+      if (!o.next_start.empty()) {
+        next = (o.next_active ? "Зараз " : "Наступне ") + o.next_start;
+        if (!o.next_end.empty()) next += "–" + o.next_end;
+      }
+      lv_label_set_text(w.out_next, next.c_str());
+      lv_obj_set_style_text_color(w.out_next, lv_color_hex(rgb565_to_rgb888(o.next_active ? 0xFA69 : 0xFFFF)), 0);
+      lv_obj_align(w.out_next, LV_ALIGN_TOP_LEFT, 0, y_after);
+      set_hidden(w.out_next, false);
+      y_after += lh + 4;
+    } else {
+      set_hidden(w.out_next, true);
+    }
+
+    if (show_upd) {
+      const long age_min = (long) (panel_airmon::age_s(o.fetched_ms) / 60);
+      const long stale = std::max(3L, (long) (config().outages_ms / 60000UL * 2UL));
+      std::string upd;
+      bool stale_now = false;
+      if (o.updated_epoch > 0) {
+        struct tm ut;
+        localtime_r(&o.updated_epoch, &ut);
+        char hhmm[8];
+        snprintf(hhmm, sizeof(hhmm), "%02d:%02d", ut.tm_hour, ut.tm_min);
+        upd = std::string("Оновлено ") + hhmm;
+        stale_now = age_min > stale;
+        if (stale_now) upd += " · застаріло";
+      } else {
+        upd = age_min <= 0 ? "Оновлено щойно" : "Оновлено " + std::to_string(age_min) + " хв тому";
+        stale_now = age_min > stale;
+      }
+      lv_label_set_text(w.out_upd, upd.c_str());
+      lv_obj_set_style_text_color(w.out_upd, lv_color_hex(rgb565_to_rgb888(stale_now ? 0xFE40 : 0x8410)), 0);
+      lv_obj_align(w.out_upd, LV_ALIGN_TOP_LEFT, 0, y_after);
+      set_hidden(w.out_upd, false);
+    } else {
+      set_hidden(w.out_upd, true);
+    }
     return;
   }
 
@@ -1022,8 +2218,16 @@ inline void render_slot(int i) {
   }
   set_hidden(w.card, false);
   apply_size(i);
-  // the map wants the whole card; every other type keeps the card padding
-  lv_obj_set_style_pad_all(w.card, c.type == "map" ? 0 : 14, 0);
+  // reset per-type colours and hide widgets that belong to other card types
+  lv_obj_remove_local_style_prop(w.card, LV_STYLE_BG_COLOR, LV_PART_MAIN | LV_STATE_DEFAULT);
+  lv_obj_remove_local_style_prop(w.card, LV_STYLE_BG_OPA, LV_PART_MAIN | LV_STATE_DEFAULT);
+  lv_obj_remove_local_style_prop(w.card, LV_STYLE_BORDER_COLOR, LV_PART_MAIN | LV_STATE_DEFAULT);
+  lv_obj_remove_local_style_prop(w.card, LV_STYLE_BORDER_OPA, LV_PART_MAIN | LV_STATE_DEFAULT);
+  hide_outage_ui(i);
+  hide_map_card_ui(i);
+  hide_weather_ui(i);
+  // the map fills the card but keeps a small inset so it never covers the border
+  lv_obj_set_style_pad_all(w.card, c.type == "map" ? 3 : 14, 0);
   set_hidden(w.map_img, true);
   set_hidden(w.box, true);
   set_hidden(w.bar_img, true);
@@ -1036,26 +2240,45 @@ inline void render_slot(int i) {
     lv_label_set_text(w.icon, "");
     lv_label_set_text(w.value, "");
     lv_label_set_text(w.label, "");
+    lv_obj_set_style_bg_color(w.card, lv_color_hex(0x000000), LV_PART_MAIN | LV_STATE_DEFAULT);
+    lv_obj_set_style_border_color(w.card, lv_color_hex(0x1A1D23), LV_PART_MAIN | LV_STATE_DEFAULT);
     if (w.map_img == nullptr) {
       w.map_img = lv_image_create(w.card);
       lv_obj_remove_flag(w.map_img, LV_OBJ_FLAG_CLICKABLE);
       lv_obj_center(w.map_img);
       w.map_dsc = new lv_image_dsc_t();
     }
-    // a flex child's new size is only real after a layout pass
+    // a flex child's new size is only real after a layout pass; use the
+    // content area (inside border + padding) so the map cannot cover the border
     lv_obj_update_layout(w.card);
-    const int cw = lv_obj_get_width(w.card), ch = lv_obj_get_height(w.card);
-    if (cw > 0 && ch > 0) {
+    const int cw = lv_obj_get_content_width(w.card), ch = lv_obj_get_content_height(w.card);
+    const int legend_h = (cw >= 180 && ch >= 120) ? 26 : 0;
+    const int mh = ch - legend_h;
+    if (cw > 0 && mh > 0) {
       const bool big = map_wants_big(cw);
-      if (w.map_w != cw || w.map_h != ch || w.map_rev != panel_map::g_revision || w.map_blink != panel_map::g_blink) {
-        map_render_into(w.map_img, *w.map_dsc, w.map_buf, w.map_alloc_w, w.map_alloc_h, cw, ch, big, -1);
-        lv_obj_set_size(w.map_img, cw, ch);
+      if (w.map_w != cw || w.map_h != mh || w.map_rev != panel_map::g_revision || w.map_blink != panel_map::g_blink) {
+        map_render_into(w.map_img, *w.map_dsc, w.map_buf, w.map_alloc_w, w.map_alloc_h, cw, mh, big, -1);
+        lv_obj_set_size(w.map_img, cw, mh);
+        lv_obj_align(w.map_img, LV_ALIGN_TOP_MID, 0, 0);
         w.map_w = cw;
-        w.map_h = ch;
+        w.map_h = mh;
         w.map_rev = panel_map::g_revision;
         w.map_blink = panel_map::g_blink;
       }
       set_hidden(w.map_img, false);
+      if (legend_h > 0) {
+        ensure_map_card_ui(i, cw >= 360 ? g_text_font : small_font_or_text());
+        lv_obj_align(w.map_legend, LV_ALIGN_BOTTOM_MID, 0, -2);
+        set_hidden(w.map_legend, false);
+        if (cw >= 300) {
+          update_home_box(w.map_home, w.map_home_name, w.map_home_level, w.map_home_dot);
+          lv_obj_align(w.map_home, LV_ALIGN_BOTTOM_LEFT, 4, -(legend_h + 4));
+        } else {
+          set_hidden(w.map_home, true);
+        }
+      } else {
+        hide_map_card_ui(i);
+      }
     }
     set_state(w.card, LV_STATE_CHECKED, false);
     set_state(w.card, LV_STATE_DISABLED, false);
@@ -1428,6 +2651,8 @@ inline void tick() {
     for (int i = 0; i < SLOTS; i++)
       if (g_cards[i].type == "clock" && g_cards[i].page == g_page) render_slot(i);
   }
+  if (g_outages_overlay.close_pending) outages_overlay_destroy();
+  if (g_weather_overlay.close_pending) weather_overlay_destroy();
   // airmon cards: redraw on new data and once a minute (ages, outage marker)
   static uint32_t seen_airmon = 0xFFFFFFFFu;
   static int last_airmon_minute = -3;
@@ -1436,15 +2661,27 @@ inline void tick() {
     last_airmon_minute = minute;
     for (int i = 0; i < SLOTS; i++)
       if (is_airmon_type(g_cards[i].type) && g_cards[i].page == g_page) render_slot(i);
+    if (g_outages_overlay.root != nullptr && !lv_obj_has_flag(g_outages_overlay.root, LV_OBJ_FLAG_HIDDEN))
+      outages_overlay_refresh();
+    if (g_weather_overlay.root != nullptr && !lv_obj_has_flag(g_weather_overlay.root, LV_OBJ_FLAG_HIDDEN))
+      weather_overlay_refresh();
   }
   uint32_t now = esphome::millis();
   for (int i = 0; i < SLOTS; i++) {
     if (g_cards[i].type != "chart") continue;
     if (g_history[i].advance(now) && g_cards[i].page == g_page) render_slot(i);
   }
+  // Same alarm/clear buzzer notifications as the canvas UI.
+  static int last_alarm = -99;
+  const int al = alarm_level();
+  if (al != last_alarm) {
+    if (last_alarm >= 0 && al >= 0) panel_buzzer::on_alarm_change(last_alarm, al);
+    last_alarm = al;
+  }
 }
 
 inline void set_small_font(const lv_font_t *font) { g_small_font = font; }
+inline void set_weather_big_font(const lv_font_t *font) { g_weather_big_font = font; }
 
 // Time fonts smallest first, then the date fonts for small and big cards.
 inline void set_clock_fonts(std::vector<const lv_font_t *> time_fonts, const lv_font_t *date_small,
@@ -1496,6 +2733,14 @@ inline void on_click(int slot) {
   }
   if (c.type == "map") {
     map_overlay_open();
+    return;
+  }
+  if (c.type == "outages") {
+    outages_overlay_open();
+    return;
+  }
+  if (c.type == "weather") {
+    weather_overlay_open();
     return;
   }
   if (c.type == "sensor" || c.type == "alarm" || c.type == "clock" || is_airmon_type(c.type)) return;

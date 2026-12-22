@@ -8,6 +8,7 @@
 <head>
   <meta charset="utf-8">
   <title>Panel editor preview</title>
+  <link rel="icon" type="image/x-icon" href="../config/panel/favicon.ico">
   <link rel="stylesheet" href="../config/panel/configurator.css">
   <style>
     body { margin: 0; padding: 20px; background: #1b1f22; color: #ccc; font: 14px system-ui, sans-serif; }
@@ -34,12 +35,16 @@
       "text/Panel Card 11": "info;info;Інфо;;0;1",
       "text/Panel Card 12": "clock;clock;;;0;3",
       "text/Panel Header Sensor": "sensor.outside_temperature",
+      "text/Panel HA URL": "",
+      "text/Panel HA Token": "",
       "text/Panel Airmon": '{"url":"","key":"","region":"kyiv-region","group":"GPV1.1","weather":900,"outages":300}',
       "text/Panel Airmon Webhook": '{"enabled":true,"url":""}',
+      "text/Panel Buzzer": '{"pin":6,"volume":60,"alarm_tune":0,"clear_tune":0,"buzz_yellow":false,"quiet":false,"quiet_from":23,"quiet_to":7}',
       "text/Panel Airmon No-IP": '{"enabled":false,"host":"","user":"","pass":"","interval":5}',
       "text/Panel Airmon Webhook Secret": "",
       "number/Screen Brightness": "80",
       "number/Screen Sleep Timeout": "60",
+      "number/Screen Dim Brightness": "3",
       "text/Panel Alarm Sensor": "binary_sensor.kyivska_oblast_air",
       "text/Panel Map": '{"url":"https://map.megainet.art/api/alerts.php","interval":60,"home":"UA-32|Феодосіївська","color":"3BA7FF","marker":true}',
       "switch/Antiburn": false,
@@ -115,30 +120,28 @@
       if (location.hash === "#icons") setTimeout(() => {
         [...document.querySelectorAll(".sp-tile")].find((x) => x.textContent.includes("Кухня"))
           .querySelector("button:nth-child(3)").click();
-        document.querySelector(".sp-card-editor .sp-icon-button").click();
-        document.querySelector(".sp-card-editor").scrollIntoView();
+        document.querySelector(".sp-form-panel .sp-icon-button").click();
+        document.querySelector(".sp-form-panel").scrollIntoView();
       }, 800);
       if (location.hash === "#chart") setTimeout(() => {
         [...document.querySelectorAll(".sp-tile")].find((x) => x.textContent.includes("Сонце"))
           .querySelector("button:nth-child(3)").click();
-        document.querySelector(".sp-card-editor").scrollIntoView();
+        document.querySelector(".sp-form-panel").scrollIntoView();
       }, 800);
       if (location.hash === "#settings") setTimeout(() => {
-        document.querySelector(".sp-screen").open = true;
-        document.querySelector(".sp-screen").scrollIntoView();
+        document.querySelector('[data-sp-view="settings"]').click();
       }, 800);
       if (location.hash === "#map") setTimeout(() => {
-        document.querySelector(".sp-screen").open = true;
-        document.querySelector(".sp-screen").scrollIntoView();
-        setTimeout(() => document.querySelector(".sp-map")?.scrollIntoView({ block: "center" }), 1200);
+        document.querySelector('[data-sp-view="settings"]').click();
+        setTimeout(() => document.querySelector('[data-sp-settings-tab="map"]').click(), 150);
       }, 800);
       if (location.hash === "#search") setTimeout(() => {
         document.querySelector(".sp-add").click();
-        const type = document.querySelector(".sp-card-editor select");
+        const type = document.querySelector(".sp-form-panel select");
         type.value = "sensor"; type.dispatchEvent(new Event("change"));
         const input = document.querySelector(".sp-entity-search input");
         input.focus(); input.value = "темп"; input.dispatchEvent(new Event("input"));
-        document.querySelector(".sp-card-editor").scrollIntoView();
+        document.querySelector(".sp-form-panel").scrollIntoView();
       }, 500);
     });
   </script>

@@ -1,22 +1,22 @@
 # Smart Home Control Panel (ESP32-S3-Touch-LCD-7)
 
-An intelligent smart home control panel based on **ESPHome** and **LVGL**. This project is optimized for the 7-inch high-definition touchscreen, providing a smooth user interface and deep integration with Home Assistant.
+An intelligent smart home control panel based on **ESPHome** with a custom RGB565 canvas UI (no LVGL on the default build) and the warm dark palette of the Prospector admin. This project is optimized for the 7-inch high-definition touchscreen, providing a smooth user interface and deep integration with Home Assistant. The previous LVGL profile is kept as `panel-s3-lvgl.yaml`.
 
 ![Smart Home Control Panel](esp32-s3-touch-lcd-7b.jpg)
 
 ## 📸 Screenshots
 
-**Panel screen** — taken from the device itself (`http://<panel-ip>/screenshot.bmp`): air-alarm card, chart cards drawn behind their values, status bar with the battery indicator.
+**Panel screen** — taken from the device itself (`http://<panel-ip>/screenshot.bmp`): custom canvas UI in the Prospector admin palette, clock, charts, sensors and status bar.
 
 ![Panel screen](docs/screenshots/panel-home.png)
 
-**Web editor** — opened from the panel's IP address (shown here with demo data from `tools/configurator_preview.html`).
+**Web editor** — opened from the panel's IP address (shown here with demo data from `tools/configurator_preview.html`). The **Settings** page is separate (top-right navigation) and grouped into tabs; the **Live screen** preview sits next to the card builder.
 
 | | |
 |---|---|
-| ![Pages and cards](docs/screenshots/admin-overview.png) Pages and cards | ![Icon picker](docs/screenshots/admin-icons.png) Icon picker (520 icons, search) |
+| ![Pages and cards with live screen](docs/screenshots/admin-overview.png) Pages, cards and live screen | ![Icon picker](docs/screenshots/admin-icons.png) Icon picker (520 icons, search) |
 | ![Entity search](docs/screenshots/admin-entity-search.png) Home Assistant entity search | ![Chart card](docs/screenshots/admin-chart-card.png) Chart card with period |
-| ![Panel settings](docs/screenshots/admin-settings.png) Panel settings: screen, status bar, air alarm, device | |
+| ![Settings tabs](docs/screenshots/admin-settings.png) Settings page with tabs | |
 
 To refresh the editor screenshots: open `tools/configurator_preview.html#icons` (also `#search`, `#chart`, `#settings`) in a browser. To grab the panel screen: `curl -o screen.bmp http://<panel-ip>/screenshot.bmp`.
 
@@ -57,39 +57,63 @@ Nothing about your home is hard-coded in the firmware. Pages, the bottom menu an
 
 ## 🏗 Project Architecture
 
-*   `panel-s3.yaml` — hardware (display, touch, CH32V003 expander, backlight, battery, antiburn).
-*   `simulator.yaml` — the same UI on a PC via SDL.
-*   `base_logic.yaml` — fonts and icons.
-*   `gui.yaml` — LVGL styles; the only page is `page_runtime`, plus the boot screen overlay.
-*   `config/panel/top_layer.yaml` — status bar, generated bottom menu, boot screen.
-*   `config/panel/system.yaml` — brightness, sleep timeout, clock and status icons (shared).
-*   `config/panel/runtime_cards.yaml` — text entities that store pages and cards (shared).
-*   `config/panel/panel_cards.h` — renders pages/cards/menu, subscribes to HA, calls HA actions.
+*   `panel-s3.yaml` — public firmware (hardware: display, touch, CH32V003 expander, backlight, battery, antiburn) with the **custom canvas UI** (default).
+*   `panel-s3-lvgl.yaml` — legacy LVGL profile (fallback/reference; same hardware, old UI).
+*   `simulator.yaml` — host/SDL build of the legacy LVGL UI.
+*   `config/panel/panel_canvas.h` — RGB565 canvas primitives, anti-aliased text renderer and scanout-safe dirty-row framebuffer flush.
+*   `config/panel/panel_ui.h` — custom UI: pages/cards/menu, touch handler, charts, HA subscriptions/actions, alarm, map/weather/outages cards and their full-screen overlays.
+*   `config/panel/fonts_aa.h` — generated 4-bit anti-aliased fonts (Roboto 14/22/36/60, clock digits 56/110/200, status icons, MDI 36) used by the canvas UI.
+*   `config/panel/system_canvas.yaml`, `runtime_cards_canvas.yaml`, `card_config_canvas.yaml` — canvas build: brightness/sleep/status, text entities and card slots.
+*   `config/panel/panel_lock.h` — recursive mutex shared by the loop/web/HA callers and the core-0 UI task.
+*   `tools/genfont_canvas.py` — regenerates `fonts_aa.h` (Pillow + the TTFs in `font/`).
+*   `base_logic.yaml`, `gui.yaml`, `config/panel/top_layer.yaml`, `system.yaml`, `runtime_cards.yaml`, `panel_cards.h` — legacy LVGL profile (`panel-s3-lvgl.yaml` / simulator).
 *   `config/panel/configurator.js` / `.css` — the web editor.
 
 ## 💡 Implementation Details (Knowledge Base)
 
 ### Pages and cards from the web page
 
-Open the panel's IP address in a browser — the page is the panel editor:
+Open the panel's IP address in a browser — the page is the panel editor (top navigation switches between **Редактор** and **Налаштування**):
 
-* **Pages** — up to 8. Each has a title, an icon and a "show in bottom menu" switch; hidden pages are reached through "go to page" cards. The first page is the start page. Pages can be reordered and deleted (their cards go with them).
-* **Cards** — up to 24 in total, on any page. Types:
+* **Живий екран** — the panel's current screen on the left of the builder (`GET /api/screen`, RLE RGB565). Refreshes every 2/5/10 s while the editor is open and the tab is visible; buttons: pause, refresh now, collapse. Paused automatically on the Settings page and in background tabs.
+* **Pages** — up to 8. Page tabs sit above the cards. *Властивості сторінки* (collapsible) edits the title, icon and "show in bottom menu" switch; hidden pages are reached through "go to page" cards. The first page is the start page. Pages can be reordered and deleted (their cards go with them).
+* **Cards** — up to 24 in total, on any page. Click *+ Додати картку* or *Змінити* on a tile; the editor opens above the grid and closes with ×/Скасувати. Types:
   * **Перемикач** — toggles `light.*`, `switch.*`, `fan.*`, `input_boolean.*`, `cover.*`, `lock.*`; highlighted when on.
   * **Датчик** — shows the state with its unit.
   * **Дія** — runs a `scene`, `script`, `automation`, `button` or `input_button`.
   * **Перехід на сторінку** — opens another page; the back button returns.
   * **Повітряна тривога** — Ukraine Alarm status: green «НЕБО ЧИСТЕ», yellow for drones only (Air (yellow)), red for ballistics (Air (red)), a general air alarm or other threats; lists the active threats.
-  * **Погода** — поточна погода для домашньої громади і 3 дні (airmon). Великий розмір — із прогнозом по днях.
-  * **Відключення** — полоса графіка на сьогодні (і на завтра, якщо опубліковано), поточний стан, найближче вікно. Група береться з «Панель airmon».
+  * **Погода** — у стилі Prospector: велика погодна іконка (сонце/місяць/хмара/дощ/сніг/гроза), велика температура, стан, відчувається/вологість/вітер, розділювач і прогноз на 3 дні з іконками. Тап відкриває повноекранні деталі, як в адмінці Airmon: поточні показники, схід/захід сонця, 12 годин почасно з температурою й опадами та прогноз на 4 дні.
+  * **Відключення** — у стилі екрана Prospector: `група · регіон`, «Без світла: X год» і поточний час, товста полоса на сьогодні з тонкою смугою на завтра (якщо опубліковано), жовта позначка поточного часу, підписи 00/06/12/18/24, рядок «Світло є» / «Наступне …» / «Зараз …» і «Оновлено …». Група береться з «Панель airmon»; для великої картки 2×2 використовується той самий масштаб шрифту, що й у великих картках панелі. Тап відкриває повноекранні деталі: повідомлення ДТЕК, велика шкала, періоди за день («відключення»/«світло», сьогодні й завтра, з годинами) та 5 останніх змін графіка з `/history`.
   * **Інфо** — Wi-Fi і давність даних тривог, погоди та відключень.
   * **Годинник** — time and date (Ukrainian weekday and month) on a transparent card; the digits use the largest size that fits (56/110/200 px), so «На всю сторінку» makes a big wall clock. Time comes from SNTP; `--:--` until synced.
+  * **Налаштування** — on-panel display settings card with four rows and touch `−`/`+` buttons: screen brightness (5–100 %), sleep/dim timer (10–3600 s), dim limit / «межа затемнення» (1–50 %, how dark the backlight goes after the timer), and anti-burn-in on/off. Changes are applied immediately to the same entities as the web admin (`Screen Brightness`, `Screen Sleep Timeout`, `Screen Dim Brightness`, `Antiburn`).
 * **Sizes** — 1×1, 2×1, 2×2, full width or the whole page (all columns × visible rows). The grid adapts to the screen: 4 columns on wide displays (3 or 2 on narrower ones), 3 rows visible, scrolls if there are more.
-* **Налаштування панелі** — brightness, sleep timeout, anti-burn-in now, status-bar sensor, air-alarm sensor, Wi‑Fi / battery info, restart.
+* **Налаштування** — a separate page with a sidebar of tabs:
+  * **Екран** — brightness, sleep timeout, dim brightness limit, anti-burn-in now, status-bar sensor;
+  * **Тривоги** — the Ukraine Alarm "Air" sensor for the region and the buzzer (pin GPIO6/-1, volume, alarm/clear tunes, threat for drones, quiet hours, test buttons);
+  * **Погода та відключення** — airmon server, region/outage group, Kyiv address lookup, weather point, API key, refresh intervals;
+  * **Карта** — alert map feed, polling interval, key, home oblast/hromada (or click on the map), marker settings and live map preview;
+  * **Вебхуки та No-IP** — airmon webhook subscription and No-IP DDNS status/settings;
+  * **Система** — Wi‑Fi/battery, restart, Home Assistant URL/token for entity search.
+
+### Custom canvas UI (default)
+
+The device UI is drawn by `panel_canvas.h` / `panel_ui.h` directly in RGB565 without LVGL. Cards, pages, bottom menu, clock, charts, map, weather and outages use the Prospector admin palette: background `#171717`, cards `#222221`, secondary `#292927`, borders `#373632`/`#302F2B`, text `#F3F1EC`, muted `#A6A198`, accent `#F5A568`, success `#8FBF72`, warning `#FFB65C`, error `#FF9D90`; the alert map keeps the semantic green/yellow/red Prospector map colours; the outage graph uses brighter bars for readability (red `#FF4D4D`, green `#4CE66B`) with slightly rounded slot columns (2 px corners, like `.oslots i { border-radius: 2px }` in the Prospector admin). Rounded corners are 12 px, text uses the generated AA Roboto fonts, and icons come from the generated MDI/status fonts (`mdi36`, `icons20`).
+
+The web editor, Home Assistant subscriptions/actions, text entities, settings and OTA are unchanged. Buzzer notifications mirror Prospector: the first valid alarm state after boot is silent, a transition to red plays the alarm tune, red → clear (or red → yellow) plays the all-clear tune, and an optional short threat signal plays on yellow/drones; quiet hours suppress sound at night. Tunes are generated non-blocking with LEDC PWM on GPIO6 (20 ms tick) and can be tested from the web editor (`POST /api/buzzer?play=alarm|clear|threat|stop`). Tap handling is registered as an ESPHome `TouchListener`; map/weather/outages cards open their detail overlays, the menu switches root pages, back/subpage navigation and vertical grid scrolling work as before.
+
+**Rendering and display sync:** rendering and framebuffer flushing run in a dedicated `panel_ui` FreeRTOS task pinned to **core 0**; the ESPHome loop (touch, Home Assistant, web server, network fetches) stays on **core 1**. Touch/config changes wake the UI task immediately instead of waiting for a frame timer. Shared data between the loop/web/HA callbacks and the UI task is protected by a recursive mutex (`panel_lock.h`); network fetches do their HTTP I/O outside the lock and only take it for the short JSON commit.
+
+Touches are processed with **widget-level dirty flags** (`Dirty`: full frame, content area, top bar, bottom menu, individual card slots, blinking map marker). A tap that changes nothing does not trigger any rendering at all; a changed sensor/toggle/chart/clock redraws only that card (or the 50 px status bar), not the whole screen. All drawing into the PSRAM canvas is paced to at most 4096 pixels (8 KB) per 1 ms (`Canvas::pace`), and the map raster renderer is paced the same way. This prevents PSRAM write bursts from starving the 60 MB/s RGB LCD scanout, which was the cause of sync loss/tearing after touches.
+
+The RGB panel uses **two hardware framebuffers**. Every update is copied from the canvas into the hidden back buffer (only the dirty rectangles, or the whole frame for page/overlay changes), flipped **atomically at the next VSync**, and only after the driver's `on_frame_buf_complete` callback confirms the old front buffer is no longer scanned are the same rectangles mirrored into it (so both hardware buffers stay identical). Writing the old front before that callback was visible as tearing/glitches during redraws. Nothing is ever written into the visible framebuffer directly. A transfer is aborted as soon as new input arrives and the latest state is rendered once (no queue of stale frames). The bounce buffer is 30 scan lines (2 × 60 KB internal RAM); the driver auto-restarts only on a real bounce-buffer underrun — the unconditional `esp_lcd_rgb_panel_restart()` that ESPHome used to call on every loop was removed because it resets DMA at every VSync and causes per-frame jitter/desync (same fix as CircuitPython PR #11522). PCLK is **30 MHz** back to the panel's original ~33 Hz refresh; 20/24 MHz were stable after the frame fence but still showed slight low-refresh flicker, so the 30 MHz clock is combined with the 30-line bounce buffer and frame-complete fencing (the old 30 MHz build lacked those), data cache lines are **64 bytes** (required by RGB bounce-buffer mode in ESP-IDF), and the boot screen is drawn once without redraws/mirroring until the first page appears. The blinking home marker is drawn on top of the cached map instead of re-rendering the ~1 MB map every second. The Guition ESP32-S3 RGB reference in `jtenniswood/espcontrol` uses the same combination: bounce buffers + double framebuffer + `on_frame_buf_complete` fencing + cache line 64B + `CONFIG_LCD_RGB_RESTART_IN_VSYNC=n` + reduced PCLK.
+
+The only extra PSRAM frame is the canvas itself (1.2 MB); there is no per-frame shadow/previous copy. The map cache (~970 KB max), weather/bar scratch buffers live in PSRAM too; the PSRAM free after boot is ~2.5 MB. Internal RAM free is ~84 KB after boot (largest block ~41 KB; it varies with HTTP/JSON activity).
 
 ### Air alarm
 
-Set the region's Ukraine Alarm **Air** sensor (`binary_sensor.<region>_air`) in *Налаштування панелі → Повітряна тривога*. The other sensors of the region (`_air_red`, `_air_yellow`, `_artillery`, `_urban_fights`, `_chemical`, `_nuclear`, `_unknown`) are derived from it. If some of them have a different entity_id in HA (for example, HA added an area prefix: `binary_sensor.<area>_<region>_air_yellow`), the editor finds them by name when you press *Зберегти* (needs the HA address and token in the editor) and stores them in the setting too. While any of them is on, the page background turns red (dark yellow if only drones), the screen wakes up and the anti-burn-in snow stops. To test, set e.g. `binary_sensor.<region>_air_yellow` to `on` in HA *Developer tools → States*.
+Set the region's Ukraine Alarm **Air** sensor (`binary_sensor.<region>_air`) in *Налаштування → Тривоги*. The other sensors of the region (`_air_red`, `_air_yellow`, `_artillery`, `_urban_fights`, `_chemical`, `_nuclear`, `_unknown`) are derived from it. If some of them have a different entity_id in HA (for example, HA added an area prefix: `binary_sensor.<area>_<region>_air_yellow`), the editor finds them by name when you press *Зберегти* (needs the HA address and token in the editor) and stores them in the setting too. While any of them is on, the page background turns red (dark yellow if only drones), the screen wakes up and the anti-burn-in snow stops. To test, set e.g. `binary_sensor.<region>_air_yellow` to `on` in HA *Developer tools → States*.
 
 The timezone is not a panel setting: Home Assistant 2026.3+ sends its own timezone to the device; the YAML value is the fallback.
 
@@ -105,10 +129,12 @@ Storage (all `text` entities, category *config*, hidden in HA by default):
 * `Panel Airmon Webhook` — `{"enabled":true,"url":""}`; empty `url` uses the panel's LAN IP
 * `Panel Airmon Webhook Secret` — internal entity (not exposed in HA/editor) holding the HMAC secret returned by airmon
 * `Panel Airmon No-IP` — `{"enabled":false,"host":"","user":"","pass":"","interval":5}`
+* `Panel Buzzer` — buzzer settings as JSON: `{"pin":6,"volume":60,"alarm_tune":0,"clear_tune":0,"buzz_yellow":false,"quiet":false,"quiet_from":23,"quiet_to":7}`. `pin` is `-1` (off) or `6` (the free header GP6/GND/3V3); alarm tunes 0=siren/1=three beeps/2=bell, clear tunes 0=C-E-G-C/1=two tones/2=short beep. Connect a passive piezo between GP6 and GND (an active buzzer also works but only produces one tone; use 3V3 for an active module).
+* `Panel HA URL` / `Panel HA Token` — Home Assistant address and long-lived token, stored in the panel's flash (restored on boot; the editor also caches them in localStorage). The panel web admin has no password, so keep it on a trusted LAN only.
 
 **Required once in Home Assistant:** *Settings → Devices & services → ESPHome → (this panel) → Configure →* enable **Allow the device to perform Home Assistant actions**. Without it toggles and actions are ignored.
 
-Entity fields in the web editor search Home Assistant entities by name or entity ID, filtered by card type. Open "Home Assistant (пошук сутностей)" in the editor and enter the HA address and a long-lived access token (HA → Profile → Security). The browser fetches the entity list straight from the HA WebSocket API; the token stays in that browser's localStorage and is never stored on the panel. `tools/configurator_preview.html` opens the editor offline with a fake device and fake HA.
+Entity fields in the web editor search Home Assistant entities by name or entity ID, filtered by card type. Open *Налаштування → Система → Home Assistant* and enter the HA address and a long-lived access token (HA → Profile → Security). The browser fetches the entity list straight from the HA WebSocket API; the URL and token are saved in the panel's flash (`Panel HA URL` / `Panel HA Token`; a token already in the browser's localStorage is migrated to the panel on the next editor open) and cached in localStorage for the current browser. The panel web admin has no password, so anyone on the same LAN can read the token via REST — keep the panel on a trusted network. `tools/configurator_preview.html` opens the editor offline with a fake device and fake HA.
 
 Icons are picked visually in the web editor (grouped grid with search). The set of icons available on the panel is listed in `config/panel/icons.txt` (MDI names, `## Group` lines start a picker group). After editing it run:
 
@@ -117,7 +143,14 @@ pip install fonttools
 python3 tools/gen_icons.py
 ```
 
-It regenerates `config/panel/icon_glyphs.yaml` (glyphs of the `mdi_36` font), `config/panel/panel_icons.h` (name → glyph table for the firmware), the icon list in `configurator.js` and the preview font embedded in `configurator.css`. Each icon costs ~0.5 KB of flash. `font_viewer.html` can still be used to browse every glyph in the font files.
+It regenerates `config/panel/icon_glyphs.yaml`, `config/panel/panel_icons.h` (name → glyph table for the firmware), the icon list in `configurator.js` and the preview font embedded in `configurator.css`. After changing icons or UI text, regenerate the canvas fonts too:
+
+```
+pip install pillow
+python3 tools/genfont_canvas.py
+```
+
+`fonts_aa.h` contains Roboto subsets (Latin + Cyrillic + punctuation, including `→`), clock digits and all 520 MDI icons at 36 px. `font_viewer.html` can still be used to browse every glyph in the font files.
 
 The web server uses plain local HTTP without auth. Keep the panel on a trusted LAN.
 
@@ -125,13 +158,19 @@ The simulator has no web server (not supported on the host platform); set its te
 
 ### Alert map by hromada
 
-A **Карта тривог** card draws the whole country, coloured per hromada: green
-peaceful, yellow threat, red alert, grey for Crimea and Sevastopol (the feed has
-no data for them). The home hromada carries a marker. A tap opens the same map
-full page (1024x500, one raster pixel per screen pixel) with a legend and a close
-button; tapping a hromada highlights it and shows its card — name, oblast, level
-and how long the level has lasted. A tap outside Ukraine clears the card, the
-next one closes the map.
+A **Карта тривог** card draws the whole country like the Prospector map page:
+by default the whole raion is coloured by its strongest hromada level (green
+peaceful, yellow threat, red alert), with darker raion borders per level,
+blue-grey oblast borders, black background and grey Crimea/Sevastopol (the feed
+has no data for them). The home hromada blinks with its alert level and carries
+the Prospector marker (black ring + coloured centre); the card also shows the
+legend (Спокій/Загроза/Тривога) and the «Домашній» home-oblast status block. A
+tap opens the same map full page (1024x500, one raster pixel per screen pixel)
+with the legend under the map, the home status and a bottom-centre hromada card —
+name, oblast, level and how long the level has lasted (shortened to fit, as on
+Prospector); tapping a hromada highlights it, a tap outside clears the card and
+the next one closes the map. `<Panel Map>` may include `"hromadas": true` to
+colour every hromada separately instead of by raion (default `false`).
 
 ![Alert map](tools/preview_map_big.png)
 
@@ -194,11 +233,11 @@ python3 tools/preview_server.py     # then open .../configurator_preview.html#ma
 The GT911 selects its I2C address (0x5D with INT low) when released from reset. The reset sequence, address selection and retries are handled by the local driver copy in `components/gt911` — see [Touchscreen (GT911) start-up](#touchscreen-gt911-start-up).
 
 ### 2. Brightness and sleep
-`Screen Brightness` and `Screen Sleep Timeout` number entities (web page / HA) replace the old settings page. After the timeout the backlight dims to 3%; the touch that wakes the screen is swallowed so it does not press a card. The power button at the right of the bottom menu dims the screen immediately.
+`Screen Brightness`, `Screen Sleep Timeout`, `Screen Dim Brightness` (default 3 %), `Antiburn` and `Panel Buzzer` entities (web page / HA / the on-panel **Налаштування** card) control the display. After the timeout the backlight dims to the configured dim limit (clamped to the normal brightness); the touch that wakes the screen is swallowed so it does not press a card. The power button at the right of the bottom menu dims the screen immediately. The web editor's favicon (`/favicon.ico`, Prospector-style dark tile with orange bars) is generated by `tools/gen_favicon.py`.
 
 ## 🚀 Build and Flash
 
-`panel-s3.yaml` is the **public firmware**: it contains no secrets (no Wi-Fi password, no API key, no OTA password), so GitHub Actions can build it and publish it in releases.
+`panel-s3.yaml` is the **public firmware** with the custom canvas UI: it contains no secrets (no Wi-Fi password, no API key, no OTA password), so GitHub Actions can build it and publish it in releases. `panel-s3-lvgl.yaml` is the legacy LVGL profile (still used by `simulator.yaml`).
 
 | What | Where it lives |
 |---|---|
@@ -211,12 +250,17 @@ Wi-Fi and the API key can only be provisioned during the first **15 minutes afte
 
 **Builds from your computer** use `panel-local.yaml` (git-ignored; copy `panel-local.example.yaml`). It adds what the CLI needs: the API key from `secrets.yaml` (`api_key`) for logs and uploads, and the upload address.
 ```bash
-esphome run panel-local.yaml --device OTA   # build + upload over Wi-Fi
+esphome run panel-local.yaml --device OTA   # build + upload over Wi-Fi (canvas UI)
 esphome logs panel-local.yaml           # logs
-esphome run simulator.yaml              # simulator (needs SDL2)
+esphome run panel-s3-lvgl.yaml --device OTA  # legacy LVGL firmware (optional fallback)
+esphome run simulator.yaml              # LVGL simulator (needs SDL2)
 ```
 
 **A new panel:** flash `panel-s3.factory.bin` from a release (USB, [web.esphome.io](https://web.esphome.io)), connect to the **Controll Panel Fallback** Wi-Fi and enter your network (or use Improv in web.esphome.io), then add the device in Home Assistant — HA generates and provisions the API key. Enable *Allow the device to perform Home Assistant actions*.
+
+#### Live screen API
+
+`GET /api/screen` returns the current panel screen (active page + status bar/bottom menu) as RLE RGB565 pairs `(uint16 count, uint16 RGB565)` with `X-Width`/`X-Height` (512×300) and `X-Screen-Width`/`X-Screen-Height` (1024×600) headers; `GET /screenshot.bmp` returns the same framebuffer as a full 1024×600 16-bit BMP. Both read the RGB panel framebuffer directly (big-endian RGB565, byte-swapped on the fly) in small 2-row chunks with a 1 ms yield, so they never allocate a full screen buffer and never starve the RGB scanout. The editor polls `/api/screen` only while the editor is visible, at 2/5/10 s. Plain HTTP, LAN only.
 
 #### OTA API (`POST /api/update`)
 
@@ -224,12 +268,13 @@ After this firmware is flashed once (USB/cable or the GitHub-release update), fu
 
 ```bash
 curl -u "admin:<API_KEY_BASE64>" \
+  -H "Expect:" \
   -H "Content-Type: application/octet-stream" \
   --data-binary @panel-s3.ota.bin \
   http://<panel-ip>/api/update
 ```
 
-`<API_KEY_BASE64>` is the API encryption key as shown in Home Assistant (the same value used as the native ESPHome OTA password). The handler streams the raw binary body straight into the next OTA partition, checks the image, switches the boot partition, replies `{"ok":true,"message":"Firmware updated. Rebooting..."}` and reboots ~1.5 s later. `Content-Type` must be `application/octet-stream` (no multipart wrapper), and a `Content-Length` header is required. The endpoint is compiled only with a provisioned API key and speaks plain HTTP: use it only on a trusted LAN/VPN or behind a TLS reverse proxy, never expose the panel directly to the internet. Before this firmware is installed, use the USB cable, native ESPHome OTA (`esphome upload`) or the GitHub-release update entity in HA.
+`<API_KEY_BASE64>` is the API encryption key as shown in Home Assistant (the same value used as the native ESPHome OTA password). The handler streams the raw binary body straight into the next OTA partition, checks the image, switches the boot partition, replies `{"ok":true,"message":"Firmware updated. Rebooting..."}` and reboots ~1.5 s later. `Content-Type` must be `application/octet-stream` (no multipart wrapper), and a `Content-Length` header is required. Pass `-H "Expect:"` so curl does not wait for `100 Continue` (otherwise the upload can stall and the web server responds `408`). The endpoint is compiled only with a provisioned API key and speaks plain HTTP: use it only on a trusted LAN/VPN or behind a TLS reverse proxy, never expose the panel directly to the internet. Before this firmware is installed, use the USB cable, native ESPHome OTA (`esphome upload`) or the GitHub-release update entity in HA.
 
 ## Releases and updates over the internet
 

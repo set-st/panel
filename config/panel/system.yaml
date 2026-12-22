@@ -70,6 +70,12 @@ interval:
           }
 
           panel_map::setup(id(http_map));  // idempotent: PSRAM tables + home hromada
+          panel_buzzer::web_poll();
+          static bool buzzer_cfg_applied = false;
+          if (!buzzer_cfg_applied) {
+            panel_buzzer::apply_config(id(panel_buzzer_config).state);
+            buzzer_cfg_applied = true;
+          }
           panel_airmon::set_rssi(id(wifi_rssi).state, id(wifi_rssi).has_state());  // info card
           auto webhook_secret = panel_webhook::tick(id(http_map), id(panel_webhook_secret).state);
           if (!webhook_secret.empty()) {
@@ -115,3 +121,7 @@ interval:
             snprintf(buf, sizeof(buf), "%d%%", pct);
             lv_label_set_text(id(lbl_bat_text), buf);
           }
+
+  - interval: 20ms
+    then:
+      - lambda: 'panel_buzzer::tick();'
